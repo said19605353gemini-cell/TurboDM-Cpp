@@ -1,0 +1,104 @@
+name: Release (Win7 C++ Build & Attest)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Surum numarasi (or. 1.0.0)'
+        required: false
+        default: '1.0.0'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-packages:
+    name: Build & Test (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            cmake_arch: x64
+          - arch: x86
+            cmake_arch: Win32
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build-${{ matrix.arch }} -A ${{ matrix.cmake_arch }}
+
+      - name: Build Release binaries
+        run: cmake --build build-${{ matrix.arch }} --config Release
+
+      - name: Run 14 C++ integration & Win7 PE audit tests
+        run: .\build-${{ matrix.arch }}\Release\TurboDMTests.exe
+
+      - name: Package ZIP archive
+        shell: pwsh
+        run: |
+          $stage = "stage-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build-${{ matrix.arch }}\Release\TurboDM.exe" "$stage\" -Force
+          Copy-Item -Recurse "BrowserExtension" "$stage\TarayiciEklentisi" -Force
+          Copy-Item "LICENSE" "$stage\" -Force
+          Copy-Item "README.md" "$stage\" -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "TurboDM-Cpp-win-${{ matrix.arch }}.zip" -CompressionLevel Optimal
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.arch }}
+          path: TurboDM-Cpp-win-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-packages
+    name: Attest & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download x64 package
+        uses: actions/download-artifact@v4
+        with:
+          name: package-x64
+          path: release-assets
+
+      - name: Download x86 package
+        uses: actions/download-artifact@v4
+        with:
+          name: package-x86
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum TurboDM-Cpp-win-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest Build Provenance (x64)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release-assets/TurboDM-Cpp-win-x64.zip
+
+      - name: Attest Build Provenance (x86)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release-assets/TurboDM-Cpp-win-x86.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/TurboDM-Cpp-win-x64.zip
+            release-assets/TurboDM-Cpp-win-x86.zip
+            release-assets/SHA256SUMS.txt

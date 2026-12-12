@@ -1,0 +1,11 @@
+build/
+build-x86/
+out/
+dist/
+*.user
+*.suo
+.vs/
+.vscode/
+Downloads/
+Temp/
+Logs/

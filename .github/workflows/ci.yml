@@ -1,0 +1,33 @@
+name: CI (C++ Build & Win7 Tests)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            cmake_arch: x64
+          - arch: x86
+            cmake_arch: Win32
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build-${{ matrix.arch }} -A ${{ matrix.cmake_arch }}
+
+      - name: Build Release binaries
+        run: cmake --build build-${{ matrix.arch }} --config Release
+
+      - name: Run C++ integration & Win7 PE audit tests
+        run: .\build-${{ matrix.arch }}\Release\TurboDMTests.exe
