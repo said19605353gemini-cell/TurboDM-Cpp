@@ -480,11 +480,11 @@ LRESULT CALLBACK AddDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(st->qualityCombo, SW_SHOW);
 
             if (!probe->success) {
-                std::wstring msg = L"Hazir (secilen kalite indirilebilir): " + str::ToWide(probe->errorMessage);
-                SetWindowTextW(st->probeStatus, msg.c_str());
+                std::wstring stTxt = L"Hazir (secilen kalite indirilebilir): " + str::ToWide(probe->errorMessage);
+                SetWindowTextW(st->probeStatus, stTxt.c_str());
             } else {
-                std::wstring msg = L"Video hazir: " + str::ToWide(probe->videoTitle);
-                SetWindowTextW(st->probeStatus, msg.c_str());
+                std::wstring stTxt = L"Video hazir: " + str::ToWide(probe->videoTitle);
+                SetWindowTextW(st->probeStatus, stTxt.c_str());
                 if (!st->userEditedName && !probe->fileName.empty()) {
                     SetWindowTextW(st->fileNameEdit, str::ToWide(probe->fileName).c_str());
                     SetWindowTextW(st->saveDirEdit, str::ToWide(settings.GetTargetDirectory(classify::Classify(probe->fileName))).c_str());
@@ -522,8 +522,8 @@ LRESULT CALLBACK AddDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_TOOLS_PROG: {
-        std::wstring msg = L"Video araclari kuruluyor: %" + std::to_wstring(static_cast<int>(wp));
-        SetWindowTextW(st->toolsLabel, msg.c_str());
+        std::wstring stTxt = L"Video araclari kuruluyor: %" + std::to_wstring(static_cast<int>(wp));
+        SetWindowTextW(st->toolsLabel, stTxt.c_str());
         return 0;
     }
 
@@ -536,8 +536,8 @@ LRESULT CALLBACK AddDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(st->installBtn, SW_HIDE);
             StartProbeAsync(st);
         } else {
-            std::wstring msg = L"Kurulum tamamlanamadi: " + str::ToWide(err ? *err : "");
-            SetWindowTextW(st->toolsLabel, msg.c_str());
+            std::wstring stTxt = L"Kurulum tamamlanamadi: " + str::ToWide(err ? *err : "");
+            SetWindowTextW(st->toolsLabel, stTxt.c_str());
         }
         return 0;
     }

@@ -10,7 +10,7 @@ on:
 jobs:
   build-and-test:
     name: Build & Test (${{ matrix.arch }})
-    runs-on: windows-latest
+    runs-on: windows-2022
     strategy:
       matrix:
         include:
