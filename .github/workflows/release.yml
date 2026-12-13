@@ -1,4 +1,4 @@
-name: Release (Win7 C++ Build & Attest)
+name: Release (Win7/8/8.1/10/11 x86 & x64 Build & Attest)
 
 on:
   push:
@@ -38,7 +38,7 @@ jobs:
       - name: Build Release binaries
         run: cmake --build build-${{ matrix.arch }} --config Release
 
-      - name: Run 14 C++ integration & Win7 PE audit tests
+      - name: Run 18 C++ integration & Win7-Win11 PE/Manifest audit tests
         run: .\build-${{ matrix.arch }}\Release\TurboDMTests.exe
 
       - name: Package ZIP archive
@@ -98,6 +98,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ## TurboDM C++ — Windows 7 SP1 / 8 / 8.1 / 10 / 11 (x86 & x64)
+
+            Saf C++20 ve yerel Win32/GDI+ arayüzüyle hazırlanmış, harici DLL / .NET / VC++ Redistributable gerektirmeyen tek `.exe` indirme yöneticisi.
+
+            ### Uyumluluk Matrisi
+            - **Windows 7 SP1, Windows 8, Windows 8.1, Windows 10, Windows 11**
+            - **x64 (64-bit):** `TurboDM-Cpp-win-x64.zip`
+            - **x86 (32-bit):** `TurboDM-Cpp-win-x86.zip` (`/LARGEADDRESSAWARE` + Subsystem `6.01` + Common Controls v6 & PerMonitorV2 Manifest)
           files: |
             release-assets/TurboDM-Cpp-win-x64.zip
             release-assets/TurboDM-Cpp-win-x86.zip

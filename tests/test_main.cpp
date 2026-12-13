@@ -611,7 +611,7 @@ int main() {
         diag::ConfigureBaseDirectory("");
     });
 
-    RunTest("14. Windows 7 SP1 PE Subsystem (6.01) & clean static import audit on TurboDM.exe", [&]() {
+    RunTest("14. Win7/8/8.1/10/11 (x86/x64) PE Subsystem (6.01), import & manifest audit", [&]() {
         std::string exeDir = str::ToUtf8(win7::GetExecutableDir());
         std::string targetExe = str::PathCombineUtf8(exeDir, "TurboDM.exe");
         HANDLE h = CreateFileW(str::ToWide(targetExe).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -627,6 +627,8 @@ int main() {
         AssertTrue(dos->e_magic == IMAGE_DOS_SIGNATURE, "Bad DOS magic");
         auto* nth = reinterpret_cast<const IMAGE_NT_HEADERS*>(pe.data() + dos->e_lfanew);
         AssertTrue(nth->Signature == IMAGE_NT_SIGNATURE, "Bad NT signature");
+        WORD wantMachine = (sizeof(void*) == 8) ? IMAGE_FILE_MACHINE_AMD64 : IMAGE_FILE_MACHINE_I386;
+        AssertTrue(nth->FileHeader.Machine == wantMachine, "PE machine mismatch for build architecture");
         AssertTrue(nth->OptionalHeader.MajorSubsystemVersion == 6 && nth->OptionalHeader.MinorSubsystemVersion == 1,
             "Expected Win7 subsystem 6.01, got " + std::to_string(nth->OptionalHeader.MajorSubsystemVersion) + "." + std::to_string(nth->OptionalHeader.MinorSubsystemVersion));
 
@@ -652,6 +654,12 @@ int main() {
             size_t dllOff = rvaToOff(desc->Name);
             std::string dllName = str::ToLowerAscii(reinterpret_cast<const char*>(pe.data() + dllOff));
             AssertTrue(!str::StartsWithIgnoreCase(dllName, "api-ms-win-"), "Win10 API set import forbidden on Win7: " + dllName);
+            static const char* kForbiddenDlls[] = {
+                "vcruntime", "msvcp", "ucrtbase", "shcore.dll", "dwmapi.dll"
+            };
+            for (const char* badDll : kForbiddenDlls) {
+                AssertTrue(dllName.find(badDll) == std::string::npos, "Forbidden non-static/Win8+ DLL import: " + dllName);
+            }
 
             DWORD iltRva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
             size_t iltOff = rvaToOff(iltRva);
@@ -664,13 +672,27 @@ int main() {
                 const char* fn = reinterpret_cast<const char*>(pe.data() + hintOff + 2);
                 static const char* kWin8PlusApis[] = {
                     "WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll",
-                    "GetSystemTimePreciseAsFileTime", "GetDpiForWindow",
-                    "SetProcessDpiAwarenessContext", "CreateFile2", "CopyFile2", "PathCchCombine"
+                    "GetSystemTimePreciseAsFileTime", "GetDpiForWindow", "GetDpiForMonitor",
+                    "SetProcessDpiAwareness", "SetProcessDpiAwarenessContext",
+                    "GetCurrentThreadStackLimits", "CreateFile2", "CopyFile2", "PathCchCombine"
                 };
                 for (const char* bad : kWin8PlusApis) {
                     AssertTrue(std::strcmp(fn, bad) != 0, std::string("Non-Win7 static import found: ") + fn);
                 }
             }
+        }
+
+        std::string rawPe(reinterpret_cast<const char*>(pe.data()), pe.size());
+        static const char* kManifestMarkers[] = {
+            "Microsoft.Windows.Common-Controls",
+            "{35138b9a-5d96-4fbd-8e2d-a2440225f93a}", // Windows 7
+            "{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}", // Windows 8
+            "{1f676c76-80e1-4239-95bb-83d0f6d0da78}", // Windows 8.1
+            "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"  // Windows 10 / 11
+        };
+        for (const char* marker : kManifestMarkers) {
+            AssertTrue(rawPe.find(marker) != std::string::npos,
+                std::string("Embedded manifest missing compatibility marker: ") + marker);
         }
     });
 

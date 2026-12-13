@@ -1,4 +1,4 @@
-name: CI (C++ Build & Win7 Tests)
+name: CI (Win7/8/8.1/10/11 x86 & x64 Build & Tests)
 
 on:
   push:
@@ -29,5 +29,5 @@ jobs:
       - name: Build Release binaries
         run: cmake --build build-${{ matrix.arch }} --config Release
 
-      - name: Run C++ integration & Win7 PE audit tests
+      - name: Run 18 C++ integration & Win7-Win11 PE/Manifest audit tests
         run: .\build-${{ matrix.arch }}\Release\TurboDMTests.exe

@@ -27,6 +27,7 @@ using FnRtlGetVersion = LONG(NTAPI*)(RtlOsVerInfoW*);
 using FnSetProcessDpiAwarenessContext = BOOL(WINAPI*)(HANDLE);
 using FnSetProcessDpiAwareness = HRESULT(WINAPI*)(int);
 using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
+using FnGetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
 using FnDwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
 using FnSetSuspendState = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
 
@@ -106,6 +107,16 @@ UINT GetWindowDpiSafe(HWND hwnd) {
                 if (dpi >= 72) return dpi;
             }
         }
+        if (auto* shcore = LoadLibraryW(L"shcore.dll")) {
+            auto fnMon = reinterpret_cast<FnGetDpiForMonitor>(GetProcAddress(shcore, "GetDpiForMonitor"));
+            UINT dpiX = 0, dpiY = 0;
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (fnMon && mon && SUCCEEDED(fnMon(mon, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY)) && dpiX >= 72) {
+                FreeLibrary(shcore);
+                return dpiX;
+            }
+            FreeLibrary(shcore);
+        }
     }
     HDC hdc = GetDC(hwnd);
     int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
@@ -160,6 +171,9 @@ void TrySetWindowCaptionColor(HWND hwnd, COLORREF captionColor, COLORREF textCol
 void ConfigureWinHttpTlsSafe(HINTERNET hSession) {
     if (!hSession) return;
 
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
+#endif
 #ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
 #define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
 #endif
@@ -170,15 +184,19 @@ void ConfigureWinHttpTlsSafe(HINTERNET hSession) {
 #define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1   0x00000080
 #endif
 
-    // On Windows 7 SP1 (with KB3140245), default WinHTTP skips TLS 1.2 unless enabled explicitly.
-    DWORD protos12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 |
-                     WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
-                     WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
-    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos12, sizeof(protos12))) {
-        DWORD protos11 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
-        if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos11, sizeof(protos11))) {
-            DWORD protos10 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
-            WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos10, sizeof(protos10));
+    // Try TLS 1.3 + 1.2 on Win10 1903+ / Win11, fall back cleanly to TLS 1.2/1.1/1.0 for Win7 SP1 / Win8 / Win8.1.
+    DWORD protos13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 |
+                     WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos13, sizeof(protos13))) {
+        DWORD protos12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 |
+                         WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
+                         WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
+        if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos12, sizeof(protos12))) {
+            DWORD protos11 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
+            if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos11, sizeof(protos11))) {
+                DWORD protos10 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
+                WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos10, sizeof(protos10));
+            }
         }
     }
 }

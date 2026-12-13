@@ -90,7 +90,11 @@ target_link_libraries(TurboDM PRIVATE
 )
 
 if(MSVC)
-    target_link_options(TurboDM PRIVATE /SUBSYSTEM:WINDOWS,6.01 /MANIFESTUAC:NO)
+    target_link_options(TurboDM PRIVATE
+        /SUBSYSTEM:WINDOWS,6.01
+        /MANIFESTUAC:NO
+        $<$<EQUAL:${CMAKE_SIZEOF_VOID_P},4>:/LARGEADDRESSAWARE>
+    )
 endif()
 
 add_custom_command(TARGET TurboDM POST_BUILD

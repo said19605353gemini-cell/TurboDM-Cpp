@@ -1,12 +1,12 @@
-# TurboDM C++ — Saf C++ Win32 İndirme Yöneticisi (Windows 7 SP1 – Windows 11)
+# TurboDM C++ — Saf C++ Win32 İndirme Yöneticisi (Windows 7 SP1 / 8 / 8.1 / 10 / 11 • x86 & x64)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/said19605353gemini-cell/TurboDM-Cpp)](https://github.com/said19605353gemini-cell/TurboDM-Cpp/releases/latest)
 [![CI](https://github.com/said19605353gemini-cell/TurboDM-Cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/said19605353gemini-cell/TurboDM-Cpp/actions/workflows/ci.yml)
 
-**TurboDM-Cpp**, [TurboDM](https://github.com/said19605353gemini-cell/TurboDM) mimarisi ve özellik mantığını sıfır `.NET` / sıfır dış çalışma zamanı bağımlılığıyla **saf C++20 + yerel Win32 API / GDI+ arayüzüne** taşıyan, **Windows 7 SP1 (`_WIN32_WINNT=0x0601`)** uyumlu tek `.exe` indirme yöneticisidir.
+**TurboDM-Cpp**, [TurboDM](https://github.com/said19605353gemini-cell/TurboDM) mimarisi ve özellik mantığını sıfır `.NET` / sıfır dış çalışma zamanı bağımlılığıyla **saf C++20 + yerel Win32 API / GDI+ arayüzüne** taşıyan; **Windows 7 SP1, Windows 8, Windows 8.1, Windows 10 ve Windows 11** işletim sistemlerinin hem **32-bit (x86)** hem **64-bit (x64)** sürümleriyle uyumlu tek `.exe` indirme yöneticisidir.
 
-> Pure native C++20 & Win32/GDI+ GUI download manager featuring full TurboDM parity: 1–32 dynamic multi-connection HTTP segmentation, live mid-download connection scaling (up & down), resumable `.tdm.meta` persistence, BCrypt AES-128 HLS (`.m3u8`), YouTube/`yt-dlp` integration, Site Grabber, Batch wildcards, Queue Scheduler, `127.0.0.1:49271` browser extension bridge, pinpoint diagnostic dumps, static CRT (`/MT`), and native Windows 7 SP1 – Windows 11 (`6.01`) compatibility.
+> Pure native C++20 & Win32/GDI+ GUI download manager featuring full TurboDM parity: 1–32 dynamic multi-connection HTTP segmentation, live mid-download connection scaling (up & down), resumable `.tdm.meta` persistence, BCrypt AES-128 HLS (`.m3u8`), YouTube/`yt-dlp` integration, Site Grabber, Batch wildcards, Queue Scheduler, `127.0.0.1:49271` browser extension bridge, pinpoint diagnostic dumps, static CRT (`/MT`), `/LARGEADDRESSAWARE` (x86), Common Controls v6 + PerMonitorV2 manifest, and native compatibility across **Windows 7 SP1, 8, 8.1, 10 & 11 (x86 & x64)**.
 
 ---
 
@@ -23,18 +23,21 @@
 
 ### Saf C++ Win32 GUI (`src/gui/`)
 - **Bağımsız Tek `.exe` (~1 MB altı, harici DLL / .NET gerektirmez)**: Statik C++ çalışma zamanı (`/MT`) ile derlenir; Visual C++ Redistributable kurulu olmayan Windows 7 SP1 bilgisayarlarda dahi doğrudan çalışır.
-- **Gerçek Windows 7 Uyumluluğu (`_WIN32_WINNT=0x0601`, Subsystem `6.01`)**:
-  - Windows 7 SP1 için WinHTTP üzerinde açık **TLS 1.2** etkinleştirmesi (`WINHTTP_OPTION_SECURE_PROTOCOLS` otomatik kademeli yapılandırma).
-  - Hiçbir Windows 8/10-özel statik DLL importu (`WaitOnAddress`, `api-ms-win-*`, `GetDpiForWindow` vb.) içermez; Per-Monitor DPI ve Windows 10/11 Koyu Başlık Çubuğu isteğe bağlı çalışma zamanında (`GetProcAddress`) çözülür.
+- **Gerçek Windows 7 / 8 / 8.1 / 10 / 11 Uyumluluğu (`_WIN32_WINNT=0x0601`, Subsystem `6.01`, `x86` & `x64`)**:
+  - Windows 7 SP1 (`TLS 1.2` açık), Windows 8 / 8.1 (`TLS 1.2` + `GetDpiForMonitor` dinamik yükleme) ve Windows 10 / 11 (`TLS 1.3` + `PerMonitorV2` + `WM_DPICHANGED` + Koyu Başlık Çubuğu) için kademeli çalışma zamanı uyarlaması.
+  - Hiçbir Windows 8/8.1/10-özel statik DLL importu (`WaitOnAddress`, `api-ms-win-*`, `GetDpiForWindow`, `shcore.dll`, `dwmapi.dll`, `vcruntime*`, `ucrtbase*`) içermez; 32-bit `x86` derlemeleri `/LARGEADDRESSAWARE` ve ortak `<supportedOS>` manifest GUID'leri (`Win7`, `Win8`, `Win8.1`, `Win10/11`) ile derlenir.
 - **Koyu / Açık Tema & Özel Çizim Bileşenleri**: GDI+ ikon araç çubuğu, canlı bant genişliği grafiği (*Sparkline*), liste içi parçalı ilerleme çubuğu, 4 sekmeli canlı İlerleme Penceresi (`İndirme Durumu`, `Hız Sınırı`, `Bitiş İşlemi`, `Log / Döküm`), Pano İzleyici, Kayan Bırakma Kutusu ve Sistem Tepsisi.
 
 ---
 
 ## İndirme ve Kurulum
 
-1. [Releases](https://github.com/said19605353gemini-cell/TurboDM-Cpp/releases/latest) sayfasından sisteminize uygun paketi indirin:
-   - **64-bit Windows 7 SP1 / 10 / 11**: `TurboDM-Cpp-win-x64.zip`
-   - **32-bit Windows 7 SP1 / 10 / 11**: `TurboDM-Cpp-win-x86.zip`
+| Sürüm / Mimari | Desteklenen Sistemler | Paket |
+| --- | --- | --- |
+| **64-bit (`x64`)** | Windows 7 SP1, Windows 8, Windows 8.1, Windows 10, Windows 11 | `TurboDM-Cpp-win-x64.zip` |
+| **32-bit (`x86`)** | Windows 7 SP1, Windows 8, Windows 8.1, Windows 10, Windows 11 | `TurboDM-Cpp-win-x86.zip` |
+
+1. [Releases](https://github.com/said19605353gemini-cell/TurboDM-Cpp/releases/latest) sayfasından sisteminize uygun paketi (`x64` veya `x86`) indirin.
 2. Arşivi bir klasöre çıkarıp `TurboDM.exe` dosyasını çalıştırın.
 3. Tarayıcı entegrasyonu için `chrome://extensions` üzerinden `TarayiciEklentisi` klasörünü yükleyin.
    - *Windows 7 Notu*: Windows 7 SP1 üzerinde HTTPS siteleri için Microsoft `KB3140245` TLS 1.2 güncellemesinin kurulu olması önerilir. YouTube/video indirmeleri için Python 3 veya Windows 7 uyumlu `yt-dlp.exe` / `ffmpeg.exe` yolunu Ayarlar penceresinden gösterebilirsiniz.
@@ -44,12 +47,12 @@
 ## Geliştirici Derlemesi (MSVC 2022 + CMake)
 
 ```powershell
-# x64 Release derleme ve 14 entegrasyon testi (MSVC x64 Native Tools Command Prompt ile)
-cmake -S . -B build
+# x64 Release derleme ve 18 entegrasyon + PE/Manifest testi (MSVC x64 Native Tools Command Prompt ile)
+cmake -S . -B build -A x64
 cmake --build build --config Release
 .\build\Release\TurboDMTests.exe
 
-# x86 (32-bit) Windows 7 uyumlu derleme ve test
+# x86 (32-bit) Windows 7/8/8.1/10/11 uyumlu derleme ve test
 cmake -S . -B build-x86 -A Win32
 cmake --build build-x86 --config Release
 .\build-x86\Release\TurboDMTests.exe

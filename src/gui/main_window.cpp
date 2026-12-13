@@ -17,6 +17,10 @@
 #include <cstdio>
 #include <map>
 
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
 namespace turbodm::gui {
 
 namespace {
@@ -1091,6 +1095,28 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         LayoutControls();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
+
+    case WM_DPICHANGED: {
+        UINT newDpi = HIWORD(wp);
+        if (newDpi >= 72) {
+            dpi_ = newDpi;
+            if (listRowImgList_) {
+                ImageList_Destroy(listRowImgList_);
+                listRowImgList_ = nullptr;
+            }
+            listRowImgList_ = ImageList_Create(1, win7::ScaleForDpi(32, dpi_), ILC_COLOR32, 1, 1);
+            ListView_SetImageList(listView_, listRowImgList_, LVSIL_SMALL);
+            TreeView_SetItemHeight(treeView_, win7::ScaleForDpi(26, dpi_));
+            RefreshTheme();
+            if (auto* sug = reinterpret_cast<const RECT*>(lp)) {
+                SetWindowPos(hwnd_, nullptr, sug->left, sug->top,
+                    sug->right - sug->left, sug->bottom - sug->top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            LayoutControls();
+        }
+        return 0;
+    }
 
     case WM_ERASEBKGND:
         return 1;
