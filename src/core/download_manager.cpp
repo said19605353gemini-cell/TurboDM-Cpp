@@ -62,6 +62,17 @@ std::string InferInitialFileName(const std::string& url, bool isVideoPage, bool 
     return "download.bin";
 }
 
+void RebuildCategoryDirectories(AppSettings& s) {
+    s.categoryDirectories = {
+        { DownloadCategory::Compressed, str::PathCombineUtf8(s.defaultSaveDirectory, "Compressed") },
+        { DownloadCategory::Documents,  str::PathCombineUtf8(s.defaultSaveDirectory, "Documents") },
+        { DownloadCategory::Music,      str::PathCombineUtf8(s.defaultSaveDirectory, "Music") },
+        { DownloadCategory::Programs,   str::PathCombineUtf8(s.defaultSaveDirectory, "Programs") },
+        { DownloadCategory::Video,      str::PathCombineUtf8(s.defaultSaveDirectory, "Video") },
+        { DownloadCategory::Other,      s.defaultSaveDirectory }
+    };
+}
+
 } // namespace
 
 DownloadManager::DownloadManager(const std::string& dataDirectory) {
@@ -86,14 +97,25 @@ void DownloadManager::Shutdown() {
     if (shuttingDown_.exchange(true)) return;
     PauseAll();
     if (schedulerThread_.joinable()) schedulerThread_.join();
-    std::vector<std::thread> toJoin;
+    std::vector<WorkerEntry> toJoin;
     {
         std::lock_guard<std::mutex> lk(workerJoinMtx_);
         toJoin = std::move(workerThreads_);
         workerThreads_.clear();
     }
-    for (auto& t : toJoin) {
-        if (t.joinable()) t.join();
+    for (auto& w : toJoin) {
+        if (w.thr.joinable()) w.thr.join();
+    }
+}
+
+void DownloadManager::ReapFinishedWorkersLocked() {
+    for (auto it = workerThreads_.begin(); it != workerThreads_.end();) {
+        if (it->done && it->done->load()) {
+            if (it->thr.joinable()) it->thr.join();
+            it = workerThreads_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -104,7 +126,11 @@ AppSettings DownloadManager::GetSettingsSnapshot() const {
 
 void DownloadManager::UpdateSettings(const AppSettings& updated) {
     std::lock_guard<std::mutex> lk(stateMtx_);
+    bool dirChanged = (updated.defaultSaveDirectory != settings_.defaultSaveDirectory);
     settings_ = updated;
+    if (dirChanged && !settings_.defaultSaveDirectory.empty()) {
+        RebuildCategoryDirectories(settings_);
+    }
     globalThrottler_.SetBytesPerSecond(
         settings_.globalSpeedLimitKBps > 0 ? settings_.globalSpeedLimitKBps * 1024 : 0);
     SaveSettingsUnlocked();
@@ -256,7 +282,14 @@ void DownloadManager::LaunchWorker(const std::string& itemId) {
     }
 
     std::lock_guard<std::mutex> jlk(workerJoinMtx_);
-    workerThreads_.emplace_back([this, itemId, run, workPtr, settingsCopy]() {
+    ReapFinishedWorkersLocked();
+    auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+    std::thread thr([this, itemId, run, workPtr, settingsCopy, doneFlag]() {
+        struct DoneGuard {
+            std::shared_ptr<std::atomic<bool>> flag;
+            ~DoneGuard() { if (flag) flag->store(true); }
+        } doneGuard{ doneFlag };
+
         auto syncProgress = [&](const DownloadItem& updated) {
             {
                 std::lock_guard<std::mutex> lk(stateMtx_);
@@ -328,6 +361,7 @@ void DownloadManager::LaunchWorker(const std::string& itemId) {
                 onCompletionActionRequested(compAct, destPath);
         }
     });
+    workerThreads_.push_back(WorkerEntry{ doneFlag, std::move(thr) });
 }
 
 bool DownloadManager::PauseDownload(const std::string& itemId) {
@@ -454,7 +488,18 @@ bool DownloadManager::RefreshUrl(const std::string& itemId, const std::string& n
         std::lock_guard<std::mutex> lk(stateMtx_);
         wasActive = activeRuns_.count(itemId) > 0;
     }
-    if (wasActive) PauseDownload(itemId);
+    if (wasActive) {
+        PauseDownload(itemId);
+        for (int i = 0; i < 40; ++i) {
+            bool busy = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMtx_);
+                busy = activeRuns_.count(itemId) > 0;
+            }
+            if (!busy) break;
+            Sleep(50);
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(stateMtx_);
         for (auto& d : items_) {
@@ -523,8 +568,8 @@ bool DownloadManager::UpdateItemMaxConnections(const std::string& itemId, int ma
         activeWork->maxConnections = clamped;
         snap = *activeWork;
     }
-    if (ctrl && ctrl->onConnectionsChanged) {
-        ctrl->onConnectionsChanged();
+    if (ctrl) {
+        ctrl->NotifyConnectionsChanged();
     }
     if (onDownloadUpdated) onDownloadUpdated(snap);
     return true;
@@ -654,9 +699,11 @@ void DownloadManager::SchedulerLoop() {
         std::vector<std::string> toStart;
         std::vector<std::string> toStopQueues;
         std::vector<PostCompletionAction> finishActions;
+        std::string defaultSaveDirSnap;
 
         {
             std::lock_guard<std::mutex> lk(stateMtx_);
+            defaultSaveDirSnap = settings_.defaultSaveDirectory;
             for (auto& q : queues_) {
                 if (q.scheduleEnabled && q.activeDays[st.wDayOfWeek % 7]) {
                     int startMin = q.startHour * 60 + q.startMinute;
@@ -713,7 +760,7 @@ void DownloadManager::SchedulerLoop() {
         for (const auto& qid : toStopQueues) StopQueue(qid);
         for (const auto& id : toStart) StartDownload(id);
         for (auto act : finishActions) {
-            if (onCompletionActionRequested) onCompletionActionRequested(act, settings_.defaultSaveDirectory);
+            if (onCompletionActionRequested) onCompletionActionRequested(act, defaultSaveDirSnap);
         }
     }
 }
@@ -726,7 +773,10 @@ void DownloadManager::LoadState() {
         if (json::Parse(raw, v) && v.IsObject()) {
             settings_.language = static_cast<AppLanguage>(v.GetInt("language", 0));
             settings_.theme = static_cast<AppTheme>(v.GetInt("theme", 0));
-            if (auto s = v.GetString("defaultSaveDirectory"); !s.empty()) settings_.defaultSaveDirectory = s;
+            if (auto s = v.GetString("defaultSaveDirectory"); !s.empty()) {
+                settings_.defaultSaveDirectory = s;
+                RebuildCategoryDirectories(settings_);
+            }
             if (auto s = v.GetString("tempDirectory"); !s.empty()) settings_.tempDirectory = s;
             settings_.maxConnectionsPerDownload = static_cast<int>(std::clamp<int64_t>(v.GetInt("maxConnectionsPerDownload", 8), 1, 32));
             settings_.globalSpeedLimitKBps = std::max<int64_t>(0, v.GetInt("globalSpeedLimitKBps", 0));
@@ -815,6 +865,11 @@ void DownloadManager::LoadState() {
                 d.referer = dv.GetString("referer");
                 d.userAgent = dv.GetString("userAgent");
                 d.cookieHeader = dv.GetString("cookieHeader");
+                if (const auto* ch = dv.Find("customHeaders"); ch && ch->IsObject()) {
+                    for (const auto& kv : ch->AsObject()) {
+                        if (kv.second.IsString()) d.customHeaders[kv.first] = kv.second.AsString();
+                    }
+                }
                 d.queueId = dv.GetString("queueId", "main");
                 d.createdAt = dv.GetString("createdAt");
                 d.completedAt = dv.GetString("completedAt");
@@ -912,6 +967,11 @@ void DownloadManager::SaveDownloadsUnlocked() const {
         dv["referer"] = d.referer;
         dv["userAgent"] = d.userAgent;
         dv["cookieHeader"] = d.cookieHeader;
+        if (!d.customHeaders.empty()) {
+            json::Value ch = json::Value::MakeObject();
+            for (const auto& kv : d.customHeaders) ch[kv.first] = kv.second;
+            dv["customHeaders"] = std::move(ch);
+        }
         dv["queueId"] = d.queueId;
         dv["createdAt"] = d.createdAt;
         dv["completedAt"] = d.completedAt;
@@ -929,6 +989,17 @@ void DownloadManager::SaveDownloadsUnlocked() const {
         arr.PushBack(std::move(dv));
     }
     WriteFileUtf8Atomic(downloadsPath_, arr.Dump(true));
+}
+
+void RebuildCategoryDirectories(AppSettings& s) {
+    s.categoryDirectories = {
+        { DownloadCategory::Compressed, str::PathCombineUtf8(s.defaultSaveDirectory, "Compressed") },
+        { DownloadCategory::Documents,  str::PathCombineUtf8(s.defaultSaveDirectory, "Documents") },
+        { DownloadCategory::Music,      str::PathCombineUtf8(s.defaultSaveDirectory, "Music") },
+        { DownloadCategory::Programs,   str::PathCombineUtf8(s.defaultSaveDirectory, "Programs") },
+        { DownloadCategory::Video,      str::PathCombineUtf8(s.defaultSaveDirectory, "Video") },
+        { DownloadCategory::Other,      s.defaultSaveDirectory }
+    };
 }
 
 } // namespace turbodm

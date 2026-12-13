@@ -11,7 +11,29 @@ namespace turbodm {
 class LiveDownloadControl {
 public:
     std::atomic<bool> cancelRequested{ false };
-    std::function<void()> onConnectionsChanged;
+
+    void SetConnectionsChangedCallback(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lk(cbMtx_);
+        onConnectionsChanged_ = std::move(cb);
+    }
+
+    void ClearConnectionsChangedCallback() {
+        std::lock_guard<std::mutex> lk(cbMtx_);
+        onConnectionsChanged_ = nullptr;
+    }
+
+    void NotifyConnectionsChanged() {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(cbMtx_);
+            cb = onConnectionsChanged_;
+        }
+        if (cb) cb();
+    }
+
+private:
+    std::mutex cbMtx_;
+    std::function<void()> onConnectionsChanged_;
 };
 
 class SegmentedDownloadEngine {

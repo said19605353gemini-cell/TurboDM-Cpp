@@ -5,7 +5,7 @@ const DEFAULT_SETTINGS = {
 };
 
 const MEDIA_EXT_RE = /\.(mp4|mkv|webm|mov|avi|flv|m3u8|mp3|flac|aac|ogg|m4a)(?:$|\?)/i;
-const VIDEO_SITE_HOST_RE = /(?:youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|dai\.ly|tiktok\.com|instagram\.com|twitter\.com|x\.com|twitch\.tv|kick\.com|facebook\.com|fb\.watch|reddit\.com|soundcloud\.com|vk\.com|bilibili\.com|rumble\.com|odysee\.com|streamable\.com)$/i;
+const VIDEO_SITE_HOST_RE = /(?:^|\.)(?:youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|dai\.ly|tiktok\.com|instagram\.com|twitter\.com|x\.com|twitch\.tv|kick\.com|facebook\.com|fb\.watch|reddit\.com|soundcloud\.com|vk\.com|bilibili\.com|rumble\.com|odysee\.com|streamable\.com)$/i;
 const tabMediaMap = new Map();
 
 async function getSettings() {

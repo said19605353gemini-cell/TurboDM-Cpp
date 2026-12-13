@@ -64,10 +64,13 @@ bool BrowserBridgeServer::Start(int port) {
         lastError_ = "WinSock2 baslatilamadi.";
         return false;
     }
+    wsaStarted_ = true;
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) {
         lastError_ = "Soket olusturulamadi.";
+        WSACleanup();
+        wsaStarted_ = false;
         return false;
     }
 
@@ -83,6 +86,8 @@ bool BrowserBridgeServer::Start(int port) {
         listen(s, SOMAXCONN) == SOCKET_ERROR) {
         lastError_ = "Port " + std::to_string(port) + " dinlenemedi (WSA " + std::to_string(WSAGetLastError()) + ").";
         closesocket(s);
+        WSACleanup();
+        wsaStarted_ = false;
         return false;
     }
 
@@ -103,6 +108,14 @@ void BrowserBridgeServer::Stop() {
     }
     if (acceptThread_.joinable())
         acceptThread_.join();
+
+    for (int i = 0; i < 60 && activeClients_.load() > 0; ++i) {
+        Sleep(25);
+    }
+    if (wsaStarted_) {
+        WSACleanup();
+        wsaStarted_ = false;
+    }
 }
 
 void BrowserBridgeServer::AcceptLoop() {
@@ -118,12 +131,22 @@ void BrowserBridgeServer::AcceptLoop() {
             continue;
         }
 
+        activeClients_.fetch_add(1);
         std::thread(&BrowserBridgeServer::HandleClient, this, static_cast<uintptr_t>(client)).detach();
     }
 }
 
 void BrowserBridgeServer::HandleClient(uintptr_t sockVal) {
+    struct ClientGuard {
+        std::atomic<int>& cnt;
+        ~ClientGuard() { cnt.fetch_sub(1); }
+    } clientGuard{ activeClients_ };
+
     SOCKET sock = static_cast<SOCKET>(sockVal);
+    if (stopRequested_.load()) {
+        closesocket(sock);
+        return;
+    }
     DWORD rcvTimeout = 5000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
 
@@ -250,6 +273,7 @@ void BrowserBridgeServer::HandleClient(uintptr_t sockVal) {
         diag::Log("Bridge", "/api/download | Url=" + req.url +
             " | Video=" + std::string(req.isVideoPage ? "true" : "false") +
             " | Quality=" + (req.preferredQuality.empty() ? "-" : req.preferredQuality));
+        if (stopRequested_.load()) { closesocket(sock); return; }
         manager_.RaiseExternalDownloadRequest(req);
         SendHttpResponse(sock, 202, "Accepted", R"({"ok":true})");
         closesocket(sock);
@@ -276,6 +300,7 @@ void BrowserBridgeServer::HandleClient(uintptr_t sockVal) {
             closesocket(sock);
             return;
         }
+        if (stopRequested_.load()) { closesocket(sock); return; }
         manager_.RaiseExternalGrabRequest(req);
         json::Value resp = json::Value::MakeObject();
         resp["ok"] = true;

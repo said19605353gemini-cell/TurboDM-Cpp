@@ -22,6 +22,16 @@ namespace {
 constexpr int64_t kMinInitialSegmentSize = 64 * 1024;
 constexpr int64_t kMinDynamicSplitSize = kMinInitialSegmentSize * 2; // 128 KB
 
+void LogItemThreadSafe(DownloadItem& item, std::mutex& itemStateMtx, const std::string& category, const std::string& message) {
+    std::string shortId;
+    {
+        std::lock_guard<std::mutex> lk(itemStateMtx);
+        item.AppendDiagnostic("[" + str::FormatNowTimeOnly() + "] [" + category + "] " + message);
+        shortId = item.id.empty() ? "-" : item.id.substr(0, std::min<size_t>(8, item.id.size()));
+    }
+    diag::Log(category, "[item:" + shortId + "] " + message);
+}
+
 void SaveMeta(const DownloadItem& item, const std::string& metaPath, std::mutex& itemStateMtx) {
     json::Value root = json::Value::MakeObject();
     {
@@ -400,7 +410,7 @@ bool DownloadSegmentWithRetry(
             if (!item.isResumable && s.downloadedBytes > 0) s.downloadedBytes = 0;
             inFlightEnd.erase(segLogicalId);
         }
-        diag::LogItem(&item, "Segmented",
+        LogItemThreadSafe(item, itemStateMtx, "Segmented",
             "Segment #" + std::to_string(segLogicalId) + " deneme " +
             std::to_string(attempt) + "/" + std::to_string(maxRetries) + " hatasi: " + errMsg);
 
@@ -468,12 +478,15 @@ void SegmentedDownloadEngine::Download(
         isResuming = TryLoadMetaIfValid(item, metaPath);
     }
 
+    bool serverChanged = false;
     if (!isResuming || item.totalBytes < 0) {
+        DownloadItem snap;
         {
             std::lock_guard<std::mutex> lk(itemStateMtx);
             item.status = DownloadStatus::Probing;
+            snap = item;
         }
-        onProgress(item);
+        onProgress(snap);
 
         DownloadItem headerCopy;
         {
@@ -482,22 +495,30 @@ void SegmentedDownloadEngine::Download(
         }
         auto probe = UrlProbeService::Probe(effUrl, settings, &headerCopy, &mainCancel);
         if (mainCancel.load()) {
-            std::lock_guard<std::mutex> lk(itemStateMtx);
-            item.status = DownloadStatus::Paused;
-            item.speedBytesPerSec = 0.0;
-            onProgress(item);
+            DownloadItem cancelSnap;
+            {
+                std::lock_guard<std::mutex> lk(itemStateMtx);
+                item.status = DownloadStatus::Paused;
+                item.speedBytesPerSec = 0.0;
+                cancelSnap = item;
+            }
+            onProgress(cancelSnap);
             return;
         }
         if (!probe.success) {
-            std::lock_guard<std::mutex> lk(itemStateMtx);
-            item.status = DownloadStatus::Error;
-            item.errorMessage = probe.errorMessage.empty() ? "Sunucuya baglanilamadi." : probe.errorMessage;
-            onProgress(item);
+            DownloadItem errSnap;
+            {
+                std::lock_guard<std::mutex> lk(itemStateMtx);
+                item.status = DownloadStatus::Error;
+                item.errorMessage = probe.errorMessage.empty() ? "Sunucuya baglanilamadi." : probe.errorMessage;
+                errSnap = item;
+            }
+            onProgress(errSnap);
             return;
         }
 
         std::lock_guard<std::mutex> lk(itemStateMtx);
-        bool serverChanged = isResuming &&
+        serverChanged = isResuming &&
             ((item.totalBytes > 0 && probe.totalBytes > 0 && item.totalBytes != probe.totalBytes) ||
              (!item.etag.empty() && !probe.etag.empty() && item.etag != probe.etag));
 
@@ -517,6 +538,7 @@ void SegmentedDownloadEngine::Download(
             InitializeSegments(item);
     }
 
+    DownloadItem startSnap;
     {
         std::lock_guard<std::mutex> lk(itemStateMtx);
         item.status = DownloadStatus::Downloading;
@@ -557,21 +579,27 @@ void SegmentedDownloadEngine::Download(
                 ++incompleteCount;
             }
         }
+        startSnap = item;
     }
-    onProgress(item);
+    onProgress(startSnap);
 
     HANDLE hFile = CreateFileW(str::ToWide(tempPartPath).c_str(),
         GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.status = DownloadStatus::Error;
-        item.errorMessage = "Gecici parca dosyasi olusturulamadi.";
-        onProgress(item);
+        DownloadItem errSnap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Error;
+            item.errorMessage = "Gecici parca dosyasi olusturulamadi.";
+            errSnap = item;
+        }
+        onProgress(errSnap);
         return;
     }
 
-    if (item.totalBytes > 0 && !isResuming)
+    bool freshStart = !isResuming || serverChanged;
+    if (item.totalBytes > 0 && freshStart)
         PreallocateFile(hFile, item.totalBytes);
 
     std::mutex fileMtx;
@@ -724,16 +752,25 @@ void SegmentedDownloadEngine::Download(
         }
     };
 
-    control->onConnectionsChanged = [&]() {
-        diag::LogItem(&item, "Segmented",
-            "Baglanti sayisi canli guncellendi: " + std::to_string(item.maxConnections));
+    control->SetConnectionsChangedCallback([&]() {
+        int curConns = 0;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            curConns = item.maxConnections;
+        }
+        LogItemThreadSafe(item, itemStateMtx, "Segmented",
+            "Baglanti sayisi canli guncellendi: " + std::to_string(curConns));
         reconcileWorkers(true);
-    };
+    });
 
     std::atomic<bool> monitorStop{ false };
     std::thread monitorThread([&]() {
         std::map<int, int64_t> lastSegBytes;
-        int64_t lastTotal = item.downloadedBytes;
+        int64_t lastTotal = 0;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            lastTotal = item.downloadedBytes;
+        }
         uint64_t lastTick = GetTickCount64();
         uint64_t lastSave = lastTick;
 
@@ -746,6 +783,7 @@ void SegmentedDownloadEngine::Download(
             lastTick = now;
 
             int64_t total = 0;
+            DownloadItem monSnap;
             {
                 std::lock_guard<std::mutex> lk(itemStateMtx);
                 for (auto& seg : item.segments) {
@@ -762,6 +800,7 @@ void SegmentedDownloadEngine::Download(
                 item.downloadedBytes = total;
                 item.speedBytesPerSec = item.speedBytesPerSec * 0.55 + totalInst * 0.45;
                 lastTotal = total;
+                monSnap = item;
             }
 
             if (now - lastSave >= 2000) {
@@ -770,11 +809,11 @@ void SegmentedDownloadEngine::Download(
             }
 
             reconcileWorkers(hasSplittableWork());
-            onProgress(item);
+            onProgress(monSnap);
         }
     });
 
-    diag::LogItem(&item, "Segmented",
+    LogItemThreadSafe(item, itemStateMtx, "Segmented",
         "Motor basliyor | Resuming=" + std::string(isResuming ? "true" : "false") +
         " | TotalBytes=" + std::to_string(item.totalBytes) +
         " | Workers=" + std::to_string(getDesiredWorkers()));
@@ -797,7 +836,7 @@ void SegmentedDownloadEngine::Download(
     }
 
     shuttingDown.store(true);
-    control->onConnectionsChanged = nullptr;
+    control->ClearConnectionsChangedCallback();
 
     // Join all spawned worker threads safely
     for (;;) {
@@ -833,6 +872,7 @@ void SegmentedDownloadEngine::Download(
     }
 
     if (mainCancel.load() && fatalError.empty()) {
+        DownloadItem pauseSnap;
         {
             std::lock_guard<std::mutex> lk(itemStateMtx);
             for (auto& s : item.segments) {
@@ -840,9 +880,10 @@ void SegmentedDownloadEngine::Download(
                     s.status = SegmentStatus::Paused;
             }
             item.status = DownloadStatus::Paused;
+            pauseSnap = item;
         }
         SaveMeta(item, metaPath, itemStateMtx);
-        onProgress(item);
+        onProgress(pauseSnap);
         return;
     }
 
@@ -857,6 +898,7 @@ void SegmentedDownloadEngine::Download(
     }
 
     if (!fatalError.empty() || anySegErr || missingBytes) {
+        DownloadItem errSnap;
         {
             std::lock_guard<std::mutex> lk(itemStateMtx);
             item.status = DownloadStatus::Error;
@@ -869,9 +911,10 @@ void SegmentedDownloadEngine::Download(
                     if (item.errorMessage.empty()) item.errorMessage = "Indirme tamamlanamadi.";
                 }
             }
+            errSnap = item;
         }
         SaveMeta(item, metaPath, itemStateMtx);
-        onProgress(item);
+        onProgress(errSnap);
         return;
     }
 
@@ -890,16 +933,21 @@ void SegmentedDownloadEngine::Download(
         if (CopyFileW(str::ToWide(tempPartPath).c_str(), str::ToWide(finalDest).c_str(), FALSE)) {
             DeleteFileW(str::ToWide(tempPartPath).c_str());
         } else {
-            std::lock_guard<std::mutex> lk(itemStateMtx);
-            item.status = DownloadStatus::Error;
-            item.errorMessage = "Indirilen dosya hedef klasore tasinamadi.";
-            onProgress(item);
+            DownloadItem errSnap;
+            {
+                std::lock_guard<std::mutex> lk(itemStateMtx);
+                item.status = DownloadStatus::Error;
+                item.errorMessage = "Indirilen dosya hedef klasore tasinamadi.";
+                errSnap = item;
+            }
+            onProgress(errSnap);
             return;
         }
     }
     DeleteFileW(str::ToWide(metaPath).c_str());
 
     auto sums = crypto::ComputeFileChecksums(str::ToWide(finalDest));
+    DownloadItem doneSnap;
     {
         std::lock_guard<std::mutex> lk(itemStateMtx);
         if (item.totalBytes < 0) item.totalBytes = item.downloadedBytes;
@@ -907,9 +955,10 @@ void SegmentedDownloadEngine::Download(
         item.md5 = sums.md5;
         item.completedAt = str::FormatNowIsoLocal();
         item.status = DownloadStatus::Completed;
+        doneSnap = item;
     }
-    diag::LogItem(&item, "Segmented", "Tamamlandi | SHA256=" + sums.sha256);
-    onProgress(item);
+    LogItemThreadSafe(item, itemStateMtx, "Segmented", "Tamamlandi | SHA256=" + sums.sha256);
+    onProgress(doneSnap);
 }
 
 } // namespace turbodm

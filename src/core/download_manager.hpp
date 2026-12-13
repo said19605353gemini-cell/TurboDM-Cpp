@@ -92,10 +92,16 @@ private:
         std::shared_ptr<DownloadItem> activeWork;
     };
 
+    struct WorkerEntry {
+        std::shared_ptr<std::atomic<bool>> done;
+        std::thread thr;
+    };
+
     void LoadState();
     void SaveSettingsUnlocked() const;
     void SaveDownloadsUnlocked() const;
     void SaveQueuesUnlocked() const;
+    void ReapFinishedWorkersLocked();
 
     void LaunchWorker(const std::string& itemId);
     void SchedulerLoop();
@@ -112,7 +118,7 @@ private:
 
     SpeedThrottler globalThrottler_{ 0 };
     std::map<std::string, ActiveRun> activeRuns_;
-    std::vector<std::thread> workerThreads_;
+    std::vector<WorkerEntry> workerThreads_;
     std::mutex workerJoinMtx_;
 
     std::atomic<bool> shuttingDown_{ false };

@@ -6,6 +6,7 @@
 #include "download_manager.hpp"
 #include "site_grabber.hpp"
 #include "str_utils.hpp"
+#include "url_probe.hpp"
 #include "video_site.hpp"
 #include "win7_compat.hpp"
 #include "zip_utils.hpp"
@@ -279,6 +280,7 @@ private:
         else if (path == "/large_slow.bin") sendBytes(payloadLarge, "application/octet-stream", true, true);
         else if (path == "/small.bin") sendBytes(payloadSmall, "application/octet-stream", true, false);
         else if (path == "/no_range.bin") sendBytes(payloadSmall, "application/octet-stream", false, false);
+        else if (path == "/no_range_probe.bin") sendBytes(payloadLarge, "application/octet-stream", false, true);
         else if (path == "/master.m3u8") {
             sendText(200, "OK", "application/vnd.apple.mpegurl",
                 "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\n/media.m3u8\n");
@@ -670,6 +672,90 @@ int main() {
                 }
             }
         }
+    });
+
+    RunTest("15. ProbeNonRangeNoFullBodyDownload", [&]() {
+        AppSettings s = AppSettings::CreateDefaults();
+        ULONGLONG t0 = GetTickCount64();
+        auto res = UrlProbeService::Probe(baseUrl + "/no_range_probe.bin", s);
+        ULONGLONG dt = GetTickCount64() - t0;
+        AssertTrue(res.success, "Probe failed on non-range resource: " + res.errorMessage);
+        AssertTrue(!res.isResumable, "Non-range resource reported resumable");
+        AssertTrue(res.totalBytes == static_cast<int64_t>(srv.payloadLarge.size()),
+            "Unexpected totalBytes: " + std::to_string(res.totalBytes));
+        AssertTrue(dt < 1200, "Probe downloaded full slow body (" + std::to_string(dt) + "ms)");
+    });
+
+    RunTest("16. SettingsCategoryDirSync & customHeaders persistence", [&]() {
+        std::string dir = str::PathCombineUtf8(testRoot, "t16");
+        std::string customBase = str::PathCombineUtf8(dir, "MyCustomDownloads");
+        std::string itemId;
+        {
+            DownloadManager dm(dir);
+            auto s = dm.GetSettingsSnapshot();
+            s.defaultSaveDirectory = customBase;
+            s.useCategorySubfolders = true;
+            dm.UpdateSettings(s);
+
+            auto updated = dm.GetSettingsSnapshot();
+            AssertTrue(updated.GetTargetDirectory(DownloadCategory::Video) == str::PathCombineUtf8(customBase, "Video"),
+                "Category directory not synced: " + updated.GetTargetDirectory(DownloadCategory::Video));
+
+            std::map<std::string, std::string> hdrs = { {"X-Test-Token", "abc-987"} };
+            auto item = dm.AddDownload(baseUrl + "/small.bin", "hdr.bin", "", 2, "main", false,
+                false, "https://ref.local", "UA-1", "SID=1", hdrs);
+            itemId = item.id;
+        }
+        {
+            DownloadManager dm2(dir);
+            auto s2 = dm2.GetSettingsSnapshot();
+            AssertTrue(s2.GetTargetDirectory(DownloadCategory::Video) == str::PathCombineUtf8(customBase, "Video"),
+                "Reloaded category directory mismatch");
+            DownloadItem loaded;
+            AssertTrue(dm2.TryGetItemSnapshot(itemId, loaded), "Failed to reload item");
+            AssertTrue(loaded.customHeaders.count("X-Test-Token") && loaded.customHeaders["X-Test-Token"] == "abc-987",
+                "customHeaders did not persist across reload");
+        }
+    });
+
+    RunTest("17. RefreshUrlWhilePausedAndActive", [&]() {
+        std::string dir = str::PathCombineUtf8(testRoot, "t17");
+        DownloadManager dm(dir);
+        auto s = dm.GetSettingsSnapshot();
+        s.defaultSaveDirectory = str::PathCombineUtf8(dir, "Downloads");
+        s.tempDirectory = str::PathCombineUtf8(dir, "Temp");
+        s.useCategorySubfolders = false;
+        dm.UpdateSettings(s);
+
+        auto item = dm.AddDownload(baseUrl + "/large_slow.bin", "refresh.bin", "", 4, "main", false);
+        dm.SetItemSpeedLimit(item.id, 128 * 1024);
+        dm.StartDownload(item.id);
+        WaitStatus(dm, item.id, [](const DownloadItem& d) { return d.status == DownloadStatus::Downloading; }, 8000);
+
+        dm.SetItemSpeedLimit(item.id, 0);
+        AssertTrue(dm.RefreshUrl(item.id, baseUrl + "/large.bin"), "RefreshUrl failed");
+        auto done = WaitStatus(dm, item.id, [](const DownloadItem& d) { return d.status == DownloadStatus::Completed || d.status == DownloadStatus::Error; }, 20000);
+        AssertTrue(done.status == DownloadStatus::Completed, "Refreshed active download did not complete: " + done.errorMessage);
+        AssertTrue(done.finalUrl == baseUrl + "/large.bin", "finalUrl mismatch after RefreshUrl");
+        AssertTrue(done.sha256 == srv.payloadLargeHash, "SHA-256 mismatch after RefreshUrl");
+    });
+
+    RunTest("18. VideoAudioM4aVsMp3", [&]() {
+        auto presets = VideoSiteService::CreateStandardPresets();
+        const VideoFormatInfo* mp3Preset = nullptr;
+        const VideoFormatInfo* m4aPreset = nullptr;
+        for (const auto& p : presets) {
+            if (p.extension == "mp3") mp3Preset = &p;
+            if (p.extension == "m4a") m4aPreset = &p;
+        }
+        AssertTrue(mp3Preset != nullptr && m4aPreset != nullptr, "Missing MP3 or M4A preset");
+        AssertTrue(mp3Preset->isAudioOnly && m4aPreset->isAudioOnly, "Audio presets must set isAudioOnly");
+        AssertTrue(mp3Preset->formatSelector == "__AUDIO_MP3__", "MP3 selector mismatch");
+        AssertTrue(m4aPreset->formatSelector != "__AUDIO_MP3__", "M4A selector must not be __AUDIO_MP3__");
+        std::string adaptedM4a = VideoSiteService::AdaptFormatSelector(m4aPreset->formatSelector, true, true);
+        std::string adaptedMp3 = VideoSiteService::AdaptFormatSelector(mp3Preset->formatSelector, true, true);
+        AssertTrue(adaptedM4a.find("m4a") != std::string::npos, "M4A selector lost m4a preference: " + adaptedM4a);
+        AssertTrue(adaptedMp3 == "bestaudio/best", "MP3 selector adaptation mismatch: " + adaptedMp3);
     });
 
     srv.Stop();

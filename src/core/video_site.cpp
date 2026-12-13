@@ -79,10 +79,23 @@ std::string BuildCommandLine(const std::string& exe, const std::vector<std::stri
         bool need = (a.find(' ') != std::string::npos || a.find('\t') != std::string::npos || a.find('"') != std::string::npos);
         if (!need) return a;
         std::string out = "\"";
+        size_t numBs = 0;
         for (size_t i = 0; i < a.size(); ++i) {
-            if (a[i] == '"') out += "\\\"";
-            else out.push_back(a[i]);
+            if (a[i] == '\\') {
+                ++numBs;
+            } else if (a[i] == '"') {
+                out.append(numBs * 2 + 1, '\\');
+                out.push_back('"');
+                numBs = 0;
+            } else {
+                if (numBs > 0) {
+                    out.append(numBs, '\\');
+                    numBs = 0;
+                }
+                out.push_back(a[i]);
+            }
         }
+        if (numBs > 0) out.append(numBs * 2, '\\');
         out.push_back('"');
         return out;
     };
@@ -92,6 +105,11 @@ std::string BuildCommandLine(const std::string& exe, const std::vector<std::stri
         cmd += quoteArg(a);
     }
     return cmd;
+}
+
+std::mutex& GetEnvLaunchMutex() {
+    static std::mutex m;
+    return m;
 }
 
 struct ProcessResult {
@@ -130,26 +148,43 @@ ProcessResult RunProcessCapture(
     si.hStdError = errWrite;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
-    if (!pythonPathEnv.empty()) {
-        SetEnvironmentVariableW(L"PYTHONPATH", str::ToWide(pythonPathEnv).c_str());
-    }
-
     std::wstring cmdW = str::ToWide(BuildCommandLine(exe, args));
     std::vector<wchar_t> cmdBuf(cmdW.begin(), cmdW.end());
     cmdBuf.push_back(L'\0');
 
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(
-        nullptr,
-        cmdBuf.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-        nullptr,
-        nullptr,
-        &si,
-        &pi);
+    BOOL ok = FALSE;
+    {
+        std::lock_guard<std::mutex> envLk(GetEnvLaunchMutex());
+        bool hadPrevPyPath = false;
+        std::wstring prevPyPath;
+        if (!pythonPathEnv.empty()) {
+            DWORD prevLen = GetEnvironmentVariableW(L"PYTHONPATH", nullptr, 0);
+            if (prevLen > 0) {
+                prevPyPath.resize(prevLen, L'\0');
+                DWORD got = GetEnvironmentVariableW(L"PYTHONPATH", prevPyPath.data(), prevLen);
+                prevPyPath.resize(got);
+                hadPrevPyPath = true;
+            }
+            SetEnvironmentVariableW(L"PYTHONPATH", str::ToWide(pythonPathEnv).c_str());
+        }
+
+        ok = CreateProcessW(
+            nullptr,
+            cmdBuf.data(),
+            nullptr,
+            nullptr,
+            TRUE,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            nullptr,
+            nullptr,
+            &si,
+            &pi);
+
+        if (!pythonPathEnv.empty()) {
+            SetEnvironmentVariableW(L"PYTHONPATH", hadPrevPyPath ? prevPyPath.c_str() : nullptr);
+        }
+    }
 
     CloseHandle(outWrite);
     CloseHandle(errWrite);
@@ -626,61 +661,84 @@ void VideoSiteDownloadEngine::Download(
     std::mutex& itemStateMtx) {
 
     const auto& cancel = control->cancelRequested;
+    DownloadItem initSnap;
     {
         std::lock_guard<std::mutex> lk(itemStateMtx);
         item.errorMessage.clear();
         item.transientStatusDetail = "Video hazirlaniyor...";
         item.status = DownloadStatus::Probing;
         itemThrottler.SetBytesPerSecond(item.speedLimitBytesPerSec);
+        initSnap = item;
     }
-    onProgress(item);
+    onProgress(initSnap);
 
     auto launch = VideoSiteService::CreateYtDlpLaunch(settings);
     if (!launch.found && settings.customYtDlpPath.empty()) {
+        DownloadItem prepSnap;
         {
             std::lock_guard<std::mutex> lk(itemStateMtx);
             item.transientStatusDetail = "Video motoru (yt-dlp) indiriliyor...";
+            prepSnap = item;
         }
-        onProgress(item);
+        onProgress(prepSnap);
         std::string err;
         VideoSiteService::InstallYtDlp(settings, [&](double pct) {
-            std::lock_guard<std::mutex> lk(itemStateMtx);
-            item.transientStatusDetail = "Video motoru kuruluyor: %" + std::to_string(static_cast<int>(pct));
-            onProgress(item);
+            DownloadItem progSnap;
+            {
+                std::lock_guard<std::mutex> lk(itemStateMtx);
+                item.transientStatusDetail = "Video motoru kuruluyor: %" + std::to_string(static_cast<int>(pct));
+                progSnap = item;
+            }
+            onProgress(progSnap);
         }, &cancel, &err);
         launch = VideoSiteService::CreateYtDlpLaunch(settings);
         if (!launch.found) {
-            std::lock_guard<std::mutex> lk(itemStateMtx);
-            item.transientStatusDetail.clear();
-            item.status = cancel.load() ? DownloadStatus::Paused : DownloadStatus::Error;
-            if (!cancel.load()) item.errorMessage = err.empty() ? "yt-dlp bulunamadi." : err;
-            onProgress(item);
+            DownloadItem errSnap;
+            {
+                std::lock_guard<std::mutex> lk(itemStateMtx);
+                item.transientStatusDetail.clear();
+                item.status = cancel.load() ? DownloadStatus::Paused : DownloadStatus::Error;
+                if (!cancel.load()) item.errorMessage = err.empty() ? "yt-dlp bulunamadi." : err;
+                errSnap = item;
+            }
+            onProgress(errSnap);
             return;
         }
     }
 
     if (!launch.found) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.transientStatusDetail.clear();
-        item.status = DownloadStatus::Error;
-        item.errorMessage = "Video motoru (yt-dlp) bulunamadi.";
-        onProgress(item);
+        DownloadItem errSnap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.transientStatusDetail.clear();
+            item.status = DownloadStatus::Error;
+            item.errorMessage = "Video motoru (yt-dlp) bulunamadi.";
+            errSnap = item;
+        }
+        onProgress(errSnap);
         return;
     }
 
     std::string ffmpeg = VideoSiteService::FindFfmpegExecutable(settings);
-    bool isMp3 = item.audioOnly || item.selectedFormatSelector == "__AUDIO_MP3__";
+    bool isMp3 = (item.selectedFormatSelector == "__AUDIO_MP3__") ||
+                 (item.audioOnly && str::EndsWithIgnoreCase(item.fileName, ".mp3"));
     bool needsFf = isMp3 || item.selectedFormatSelector.find('+') != std::string::npos || item.selectedFormatSelector.empty();
     if (ffmpeg.empty() && needsFf && !launch.isBatchShim) {
+        DownloadItem ffPrepSnap;
         {
             std::lock_guard<std::mutex> lk(itemStateMtx);
             item.transientStatusDetail = "Video donusturucu (FFmpeg) indiriliyor...";
+            ffPrepSnap = item;
         }
-        onProgress(item);
+        onProgress(ffPrepSnap);
         ffmpeg = VideoSiteService::InstallFfmpeg(settings, [&](double pct) {
-            std::lock_guard<std::mutex> lk(itemStateMtx);
-            item.transientStatusDetail = "FFmpeg kuruluyor: %" + std::to_string(static_cast<int>(pct));
-            onProgress(item);
+            DownloadItem ffSnap;
+            {
+                std::lock_guard<std::mutex> lk(itemStateMtx);
+                item.transientStatusDetail = "FFmpeg kuruluyor: %" + std::to_string(static_cast<int>(pct));
+                ffSnap = item;
+            }
+            onProgress(ffSnap);
         }, &cancel);
     }
 
@@ -696,6 +754,7 @@ void VideoSiteDownloadEngine::Download(
     std::string jsRt = VideoSiteService::FindJsRuntimeSpec();
     bool tryAuthFirst = VideoSiteService::ShouldSendCookiesFirst(item.EffectiveUrl(), item.cookieHeader, jsRt);
 
+    DownloadItem dlStartSnap;
     {
         std::lock_guard<std::mutex> lk(itemStateMtx);
         item.transientStatusDetail.clear();
@@ -706,8 +765,9 @@ void VideoSiteDownloadEngine::Download(
             s.index = 0; s.startByte = 0; s.endByte = 999; s.status = SegmentStatus::Downloading;
             item.segments.push_back(s);
         }
+        dlStartSnap = item;
     }
-    onProgress(item);
+    onProgress(dlStartSnap);
 
     auto runDownload = [&](bool withAuth) -> ProcessResult {
         std::vector<std::string> args = launch.baseArgs;
@@ -752,21 +812,29 @@ void VideoSiteDownloadEngine::Download(
         return RunProcessCapture(launch.exePath, args, FindPyYtDlpDir(), cancel, [&](const std::string& line) {
             auto parsed = VideoSiteService::ParseYtDlpProgressLine(line);
             if (parsed.valid) {
-                std::lock_guard<std::mutex> lk(itemStateMtx);
-                if (parsed.totalBytes > 0) item.totalBytes = parsed.totalBytes;
-                if (item.totalBytes > 0)
-                    item.downloadedBytes = static_cast<int64_t>(parsed.percent / 100.0 * static_cast<double>(item.totalBytes));
-                item.speedBytesPerSec = parsed.speedBps;
-                if (!item.segments.empty()) {
-                    item.segments[0].downloadedBytes = static_cast<int64_t>(parsed.percent * 10.0);
-                    item.segments[0].speedBytesPerSec = parsed.speedBps;
+                DownloadItem progSnap;
+                {
+                    std::lock_guard<std::mutex> lk(itemStateMtx);
+                    if (parsed.totalBytes > 0) item.totalBytes = parsed.totalBytes;
+                    if (item.totalBytes > 0)
+                        item.downloadedBytes = static_cast<int64_t>(parsed.percent / 100.0 * static_cast<double>(item.totalBytes));
+                    item.speedBytesPerSec = parsed.speedBps;
+                    if (!item.segments.empty()) {
+                        item.segments[0].downloadedBytes = static_cast<int64_t>(parsed.percent * 10.0);
+                        item.segments[0].speedBytesPerSec = parsed.speedBps;
+                    }
+                    progSnap = item;
                 }
-                onProgress(item);
+                onProgress(progSnap);
             } else if (str::StartsWithIgnoreCase(line, "[Merger]") || str::ContainsIgnoreCase(line, "Merging formats")) {
-                std::lock_guard<std::mutex> lk(itemStateMtx);
-                item.status = DownloadStatus::Merging;
-                item.transientStatusDetail = "Ses ve video birlestiriliyor...";
-                onProgress(item);
+                DownloadItem mergeSnap;
+                {
+                    std::lock_guard<std::mutex> lk(itemStateMtx);
+                    item.status = DownloadStatus::Merging;
+                    item.transientStatusDetail = "Ses ve video birlestiriliyor...";
+                    mergeSnap = item;
+                }
+                onProgress(mergeSnap);
             }
         });
     };
@@ -777,22 +845,30 @@ void VideoSiteDownloadEngine::Download(
     }
 
     if (cancel.load()) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.status = DownloadStatus::Paused;
-        item.speedBytesPerSec = 0.0;
-        item.transientStatusDetail.clear();
-        onProgress(item);
+        DownloadItem snap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Paused;
+            item.speedBytesPerSec = 0.0;
+            item.transientStatusDetail.clear();
+            snap = item;
+        }
+        onProgress(snap);
         return;
     }
 
     if (pr.exitCode != 0) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.status = DownloadStatus::Error;
-        item.speedBytesPerSec = 0.0;
-        item.transientStatusDetail.clear();
-        auto errLines = str::SplitLines(pr.stderrText);
-        item.errorMessage = errLines.empty() ? ("yt-dlp hata kodu: " + std::to_string(pr.exitCode)) : errLines.back();
-        onProgress(item);
+        DownloadItem snap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Error;
+            item.speedBytesPerSec = 0.0;
+            item.transientStatusDetail.clear();
+            auto errLines = str::SplitLines(pr.stderrText);
+            item.errorMessage = errLines.empty() ? ("yt-dlp hata kodu: " + std::to_string(pr.exitCode)) : errLines.back();
+            snap = item;
+        }
+        onProgress(snap);
         return;
     }
 
@@ -818,10 +894,14 @@ void VideoSiteDownloadEngine::Download(
     }
 
     if (produced.empty()) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.status = DownloadStatus::Error;
-        item.errorMessage = "Indirilen video dosyasi bulunamadi.";
-        onProgress(item);
+        DownloadItem snap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Error;
+            item.errorMessage = "Indirilen video dosyasi bulunamadi.";
+            snap = item;
+        }
+        onProgress(snap);
         return;
     }
 
@@ -837,12 +917,24 @@ void VideoSiteDownloadEngine::Download(
     }
 
     if (!MoveFileExW(str::ToWide(produced).c_str(), str::ToWide(destPath).c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        CopyFileW(str::ToWide(produced).c_str(), str::ToWide(destPath).c_str(), FALSE);
-        DeleteFileW(str::ToWide(produced).c_str());
+        if (CopyFileW(str::ToWide(produced).c_str(), str::ToWide(destPath).c_str(), FALSE)) {
+            DeleteFileW(str::ToWide(produced).c_str());
+        } else {
+            DownloadItem snap;
+            {
+                std::lock_guard<std::mutex> lk(itemStateMtx);
+                item.status = DownloadStatus::Error;
+                item.errorMessage = "Indirilen video hedef klasore tasinamadi.";
+                snap = item;
+            }
+            onProgress(snap);
+            return;
+        }
     }
     RemoveDirectoryW(str::ToWide(workDir).c_str());
 
     auto sums = crypto::ComputeFileChecksums(str::ToWide(destPath));
+    DownloadItem doneSnap;
     {
         std::lock_guard<std::mutex> lk(itemStateMtx);
         item.fileName = finalName;
@@ -860,8 +952,9 @@ void VideoSiteDownloadEngine::Download(
         item.md5 = sums.md5;
         item.completedAt = str::FormatNowIsoLocal();
         item.status = DownloadStatus::Completed;
+        doneSnap = item;
     }
-    onProgress(item);
+    onProgress(doneSnap);
 }
 
 } // namespace turbodm

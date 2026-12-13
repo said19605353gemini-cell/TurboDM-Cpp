@@ -14,9 +14,9 @@
     <button id="grab-btn" class="btn-secondary" title="Sayfadaki tüm linkleri TurboDM Site Yakalayıcıya gönder">Linkleri Yakala</button>
   </div>
 
-  <div id="video-page-card" class="card" style="display:none;border-color:#0ea5e9;">
-    <div style="font-weight:600;margin-bottom:6px;color:#38bdf8;">Video Sayfası Algılandı</div>
-    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:5px;">
+  <div id="video-page-card" class="card card-accent" style="display:none;">
+    <div class="card-accent-title">Video Sayfası Algılandı</div>
+    <div class="quality-grid">
       <button class="btn-primary quick-q-btn" data-q="1080">1080p</button>
       <button class="btn-primary quick-q-btn" data-q="720">720p</button>
       <button class="btn-primary quick-q-btn" data-q="480">480p</button>
@@ -29,11 +29,17 @@
   <div class="card">
     <label class="toggle-row">
       <span>Tarayıcı indirmelerini otomatik yakala</span>
-      <input type="checkbox" id="chk-intercept" />
+      <span class="switch">
+        <input type="checkbox" id="chk-intercept" />
+        <span class="slider"></span>
+      </span>
     </label>
     <label class="toggle-row">
       <span>Videonun sağ üstünde indirme butonu göster</span>
-      <input type="checkbox" id="chk-videobar" />
+      <span class="switch">
+        <input type="checkbox" id="chk-videobar" />
+        <span class="slider"></span>
+      </span>
     </label>
   </div>
 

@@ -16,6 +16,7 @@
 #define WM_APP_CLIPBOARD_URL     (WM_APP + 7)
 #define WM_APP_SHOW_MAIN         (WM_APP + 8)
 #define WM_APP_OPEN_PROGRESS     (WM_APP + 9)
+#define WM_APP_CLOSE_PROGRESS    (WM_APP + 10)
 
 // Menu / toolbar command IDs
 #define IDM_TASK_ADD             1001

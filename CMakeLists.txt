@@ -68,7 +68,7 @@ add_executable(TurboDM WIN32
     src/gui/add_dialog.cpp
     src/gui/progress_dialog.cpp
     src/gui/other_dialogs.cpp
-    src/app_manifest.xml
+    src/app_manifest.manifest
     src/resources.rc
 )
 
@@ -90,7 +90,7 @@ target_link_libraries(TurboDM PRIVATE
 )
 
 if(MSVC)
-    target_link_options(TurboDM PRIVATE /SUBSYSTEM:WINDOWS,6.01)
+    target_link_options(TurboDM PRIVATE /SUBSYSTEM:WINDOWS,6.01 /MANIFESTUAC:NO)
 endif()
 
 add_custom_command(TARGET TurboDM POST_BUILD

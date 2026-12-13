@@ -1,5 +1,5 @@
 document.addEventListener("DOMContentLoaded", async () => {
-  const VIDEO_SITE_HOST_RE = /(?:youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|dai\.ly|tiktok\.com|instagram\.com|twitter\.com|x\.com|twitch\.tv|kick\.com|facebook\.com|fb\.watch|reddit\.com|soundcloud\.com|vk\.com|bilibili\.com|rumble\.com|odysee\.com|streamable\.com)$/i;
+  const VIDEO_SITE_HOST_RE = /(?:^|\.)(?:youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|dai\.ly|tiktok\.com|instagram\.com|twitter\.com|x\.com|twitch\.tv|kick\.com|facebook\.com|fb\.watch|reddit\.com|soundcloud\.com|vk\.com|bilibili\.com|rumble\.com|odysee\.com|streamable\.com)$/i;
 
   const statusLine = document.getElementById("status-line");
   const chkIntercept = document.getElementById("chk-intercept");

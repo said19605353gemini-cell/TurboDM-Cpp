@@ -60,6 +60,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+            if (msg.wParam == 'N') {
+                SendMessageW(ctx.mainHwnd, WM_COMMAND, MAKEWPARAM(1001 /* IDM_TASK_ADD */, 0), 0);
+                continue;
+            }
+            if (msg.wParam == 'F') {
+                HWND hSearch = GetDlgItem(ctx.mainHwnd, 5010 /* IDC_SEARCH_EDIT */);
+                if (hSearch && IsWindow(hSearch)) {
+                    SetFocus(hSearch);
+                    SendMessageW(hSearch, EM_SETSEL, 0, -1);
+                }
+                continue;
+            }
+        }
         // Route Tab/Esc/Enter dialog navigation cleanly for modeless progress windows too
         HWND active = GetActiveWindow();
         if (active && active != ctx.mainHwnd && IsDialogMessageW(active, &msg))

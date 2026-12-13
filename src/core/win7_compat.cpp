@@ -138,6 +138,25 @@ void TrySetDarkTitleBar(HWND hwnd, bool dark) {
     if (loaded) FreeLibrary(dwm);
 }
 
+void TrySetWindowCaptionColor(HWND hwnd, COLORREF captionColor, COLORREF textColor, COLORREF borderColor) {
+    if (!hwnd || !IsWindows10OrGreaterReal()) return;
+    HMODULE dwm = GetModuleHandleW(L"dwmapi.dll");
+    bool loaded = false;
+    if (!dwm) {
+        dwm = LoadLibraryW(L"dwmapi.dll");
+        loaded = dwm != nullptr;
+    }
+    if (!dwm) return;
+    auto fn = reinterpret_cast<FnDwmSetWindowAttribute>(
+        GetProcAddress(dwm, "DwmSetWindowAttribute"));
+    if (fn) {
+        fn(hwnd, 34 /* DWMWA_BORDER_COLOR */, &borderColor, sizeof(borderColor));
+        fn(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &captionColor, sizeof(captionColor));
+        fn(hwnd, 36 /* DWMWA_TEXT_COLOR */, &textColor, sizeof(textColor));
+    }
+    if (loaded) FreeLibrary(dwm);
+}
+
 void ConfigureWinHttpTlsSafe(HINTERNET hSession) {
     if (!hSession) return;
 

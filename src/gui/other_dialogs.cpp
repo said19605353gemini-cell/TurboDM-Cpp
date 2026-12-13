@@ -3,12 +3,16 @@
 #include "batch_expander.hpp"
 #include "category_classifier.hpp"
 #include "crypto_utils.hpp"
+#include "resource.h"
 #include "site_grabber.hpp"
 #include "str_utils.hpp"
 #include "win7_compat.hpp"
 
 #include <commctrl.h>
 #include <shellapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -29,6 +33,15 @@ std::wstring GetTxt(HWND h) {
     return s;
 }
 
+std::string TryExtractUrlShortcut(const std::wstring& filePath) {
+    if (!str::EndsWithIgnoreCase(str::ToUtf8(filePath), ".url")) return "";
+    wchar_t buf[2048]{};
+    DWORD n = GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"", buf, 2048, filePath.c_str());
+    if (n == 0) return "";
+    std::string u = str::Trim(str::ToUtf8(std::wstring(buf, n)));
+    return str::IsHttpUrl(u) ? u : "";
+}
+
 template <typename StateT>
 void RunModalLoop(HWND hwnd, HWND owner, StateT* st) {
     if (owner && IsWindowVisible(owner) && !IsIconic(owner))
@@ -36,7 +49,14 @@ void RunModalLoop(HWND hwnd, HWND owner, StateT* st) {
     win7::BringWindowToForegroundSafe(hwnd, true);
 
     MSG msg{};
-    while (st->running && IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (st->running && IsWindow(hwnd)) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (gm < 0) break;
+
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             continue;
@@ -46,6 +66,7 @@ void RunModalLoop(HWND hwnd, HWND owner, StateT* st) {
         DispatchMessageW(&msg);
     }
 
+    if (IsWindow(hwnd)) DestroyWindow(hwnd);
     if (owner && IsWindow(owner)) {
         EnableWindow(owner, TRUE);
         SetForegroundWindow(owner);
@@ -71,8 +92,10 @@ HWND MakeEdit(HWND parent, const wchar_t* text, int x, int y, int w, int h, UINT
 
 HWND MakeBtn(HWND parent, const wchar_t* text, int x, int y, int w, int h, UINT dpi, int id) {
     auto S = [&](int px) { return win7::ScaleForDpi(px, dpi); };
-    return CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+    HWND ctrl = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
         S(x), S(y), S(w), S(h), parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+    AttachHoverSubclass(ctrl);
+    return ctrl;
 }
 
 HWND MakeCheck(HWND parent, const wchar_t* text, int x, int y, int w, int h, UINT dpi, HFONT font, bool checked, int id = 0) {
@@ -124,27 +147,29 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->dpi = win7::GetWindowDpiSafe(hwnd);
         auto s = st->ctx->manager->GetSettingsSnapshot();
         st->res.Update(s.theme, st->dpi);
+        const auto& pal = st->res.Palette();
         win7::TrySetDarkTitleBar(hwnd, s.theme == AppTheme::Dark);
+        win7::TrySetWindowCaptionColor(hwnd, pal.bgPrimary, pal.textPrimary, pal.border);
         HFONT fn = st->res.FontNormal();
 
         int y = 14;
-        MakeLbl(hwnd, L"Varsayilan Kayit Klasoru:", 16, y + 3, 180, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Varsayılan Kayıt Klasörü:", 16, y + 3, 180, 18, st->dpi, fn);
         st->saveDirEd = MakeEdit(hwnd, str::ToWide(s.defaultSaveDirectory).c_str(), 200, y, 270, 24, st->dpi, fn);
         MakeBtn(hwnd, L"...", 476, y, 36, 24, st->dpi, 4001);
         y += 30;
 
-        MakeLbl(hwnd, L"Gecici Parca Klasoru:", 16, y + 3, 180, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Geçici Parça Klasörü:", 16, y + 3, 180, 18, st->dpi, fn);
         st->tempDirEd = MakeEdit(hwnd, str::ToWide(s.tempDirectory).c_str(), 200, y, 270, 24, st->dpi, fn);
         MakeBtn(hwnd, L"...", 476, y, 36, 24, st->dpi, 4002);
         y += 30;
 
-        MakeLbl(hwnd, L"Varsayilan Baglanti (1-32):", 16, y + 3, 180, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Varsayılan Bağlantı (1-32):", 16, y + 3, 180, 18, st->dpi, fn);
         st->maxConnEd = MakeEdit(hwnd, std::to_wstring(s.maxConnectionsPerDownload).c_str(), 200, y, 70, 24, st->dpi, fn, ES_NUMBER);
-        MakeLbl(hwnd, L"Genel Hiz Siniri (KB/s):", 285, y + 3, 145, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Genel Hız Sınırı (KB/s):", 285, y + 3, 145, 18, st->dpi, fn);
         st->speedLimEd = MakeEdit(hwnd, std::to_wstring(s.globalSpeedLimitKBps).c_str(), 435, y, 77, 24, st->dpi, fn, ES_NUMBER);
         y += 30;
 
-        MakeLbl(hwnd, L"Zaman Asimi (sn):", 16, y + 3, 180, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Zaman Aşımı (sn):", 16, y + 3, 180, 18, st->dpi, fn);
         st->timeoutEd = MakeEdit(hwnd, std::to_wstring(s.connectTimeoutSeconds).c_str(), 200, y, 70, 24, st->dpi, fn, ES_NUMBER);
         MakeLbl(hwnd, L"Tekrar Deneme:", 285, y + 3, 145, 18, st->dpi, fn);
         st->retriesEd = MakeEdit(hwnd, std::to_wstring(s.maxRetries).c_str(), 435, y, 77, 24, st->dpi, fn, ES_NUMBER);
@@ -152,59 +177,59 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         MakeLbl(hwnd, L"Tema / Dil:", 16, y + 3, 180, 18, st->dpi, fn);
         st->themeCb = MakeCombo(hwnd, 200, y, 145, 100, st->dpi, fn);
-        SendMessageW(st->themeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Koyu (Dark)"));
-        SendMessageW(st->themeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Acik (Light)"));
+        SendMessageW(st->themeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Koyu (Midnight)"));
+        SendMessageW(st->themeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Açık (Cloud)"));
         SendMessageW(st->themeCb, CB_SETCURSEL, s.theme == AppTheme::Light ? 1 : 0, 0);
 
         st->langCb = MakeCombo(hwnd, 355, y, 157, 100, st->dpi, fn);
-        SendMessageW(st->langCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Turkce"));
+        SendMessageW(st->langCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Türkçe"));
         SendMessageW(st->langCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
         SendMessageW(st->langCb, CB_SETCURSEL, s.language == AppLanguage::English ? 1 : 0, 0);
         y += 32;
 
-        MakeLbl(hwnd, L"Ayni Dosya Kurali / Proxy:", 16, y + 3, 180, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Aynı Dosya Kuralı / Proxy:", 16, y + 3, 180, 18, st->dpi, fn);
         st->dupCb = MakeCombo(hwnd, 200, y, 145, 100, st->dpi, fn);
-        SendMessageW(st->dupCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Otomatik Yeniden Adlandir"));
-        SendMessageW(st->dupCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Uzerine Yaz"));
+        SendMessageW(st->dupCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Otomatik Yeniden Adlandır"));
+        SendMessageW(st->dupCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Üzerine Yaz"));
         SendMessageW(st->dupCb, CB_SETCURSEL, s.duplicateRule == DuplicateFileRule::Overwrite ? 1 : 0, 0);
 
         st->proxyCb = MakeCombo(hwnd, 355, y, 157, 120, st->dpi, fn);
         SendMessageW(st->proxyCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Sistem Proxy"));
         SendMessageW(st->proxyCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Proxy Yok"));
-        SendMessageW(st->proxyCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Ozel Proxy"));
+        SendMessageW(st->proxyCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Özel Proxy"));
         SendMessageW(st->proxyCb, CB_SETCURSEL, static_cast<WPARAM>(s.proxyMode), 0);
         y += 32;
 
-        MakeLbl(hwnd, L"Ozel Proxy Host / Port:", 16, y + 3, 180, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Özel Proxy Host / Port:", 16, y + 3, 180, 18, st->dpi, fn);
         st->proxyHostEd = MakeEdit(hwnd, str::ToWide(s.proxyHost).c_str(), 200, y, 225, 24, st->dpi, fn);
         st->proxyPortEd = MakeEdit(hwnd, std::to_wstring(s.proxyPort).c_str(), 432, y, 80, 24, st->dpi, fn, ES_NUMBER);
         y += 30;
 
-        st->subDirChk = MakeCheck(hwnd, L"Kategoriye gore alt klasorlere ayir (Video, Muzik vb.)", 16, y, 496, 20, st->dpi, fn, s.useCategorySubfolders);
+        st->subDirChk = MakeCheck(hwnd, L"Kategoriye göre alt klasörlere ayır (Video, Müzik vb.)", 16, y, 496, 20, st->dpi, fn, s.useCategorySubfolders);
         y += 24;
-        st->clipChk = MakeCheck(hwnd, L"Panodaki indirilebilir baglantilari otomatik algila", 16, y, 496, 20, st->dpi, fn, s.clipboardMonitorEnabled);
+        st->clipChk = MakeCheck(hwnd, L"Panodaki indirilebilir bağlantıları otomatik algıla", 16, y, 496, 20, st->dpi, fn, s.clipboardMonitorEnabled);
         y += 24;
-        st->progChk = MakeCheck(hwnd, L"Indirme baslayinca ilerleme penceresini goster", 16, y, 300, 20, st->dpi, fn, s.showProgressDialog);
+        st->progChk = MakeCheck(hwnd, L"İndirme başlayınca ilerleme penceresini göster", 16, y, 305, 20, st->dpi, fn, s.showProgressDialog);
         st->autoCloseChk = MakeCheck(hwnd, L"Bitince otomatik kapat", 325, y, 185, 20, st->dpi, fn, s.autoCloseProgressDialog);
         y += 24;
-        st->soundChk = MakeCheck(hwnd, L"Tamamlaninca ses cal", 16, y, 180, 20, st->dpi, fn, s.playSoundOnComplete);
-        st->trayChk = MakeCheck(hwnd, L"Kapatinca tepsiye kucult", 200, y, 165, 20, st->dpi, fn, s.minimizeToTrayOnClose);
-        st->winStartChk = MakeCheck(hwnd, L"Windows ile baslat", 372, y, 145, 20, st->dpi, fn, s.startWithWindows);
+        st->soundChk = MakeCheck(hwnd, L"Tamamlanınca ses çal", 16, y, 180, 20, st->dpi, fn, s.playSoundOnComplete);
+        st->trayChk = MakeCheck(hwnd, L"Kapatınca tepsiye küçült", 200, y, 165, 20, st->dpi, fn, s.minimizeToTrayOnClose);
+        st->winStartChk = MakeCheck(hwnd, L"Windows ile başlat", 372, y, 145, 20, st->dpi, fn, s.startWithWindows);
         y += 26;
 
-        st->bridgeChk = MakeCheck(hwnd, L"Tarayici Koprusu Portu:", 16, y + 2, 180, 20, st->dpi, fn, s.browserBridgeEnabled);
+        st->bridgeChk = MakeCheck(hwnd, L"Tarayıcı Köprüsü Portu:", 16, y + 2, 180, 20, st->dpi, fn, s.browserBridgeEnabled);
         st->bridgePortEd = MakeEdit(hwnd, std::to_wstring(s.browserBridgePort).c_str(), 200, y, 80, 24, st->dpi, fn, ES_NUMBER);
         y += 32;
 
-        MakeLbl(hwnd, L"Ozel yt-dlp Yolu:", 16, y + 3, 180, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Özel yt-dlp Yolu:", 16, y + 3, 180, 18, st->dpi, fn);
         st->ytdlpEd = MakeEdit(hwnd, str::ToWide(s.customYtDlpPath).c_str(), 200, y, 312, 24, st->dpi, fn);
         y += 28;
-        MakeLbl(hwnd, L"Ozel FFmpeg Yolu:", 16, y + 3, 180, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Özel FFmpeg Yolu:", 16, y + 3, 180, 18, st->dpi, fn);
         st->ffmpegEd = MakeEdit(hwnd, str::ToWide(s.customFfmpegPath).c_str(), 200, y, 312, 24, st->dpi, fn);
         y += 38;
 
         MakeBtn(hwnd, L"Kaydet", 302, y, 100, 30, st->dpi, 4010);
-        MakeBtn(hwnd, L"Iptal", 412, y, 100, 30, st->dpi, 4011);
+        MakeBtn(hwnd, L"İptal", 412, y, 100, 30, st->dpi, 4011);
         return 0;
     }
 
@@ -213,7 +238,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         FillRect(reinterpret_cast<HDC>(wp), &rc, st->res.BrushPrimary());
         return 1;
     }
-    case WM_CTLCOLORSTATIC: {
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
         HDC hdc = reinterpret_cast<HDC>(wp);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, st->res.Palette().textPrimary);
@@ -234,10 +260,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int id = LOWORD(wp);
         if (id == 4001) {
             std::wstring p = GetTxt(st->saveDirEd);
-            if (win7::PickFolderDialog(hwnd, L"Kayit Klasoru Sec", p)) SetWindowTextW(st->saveDirEd, p.c_str());
+            if (win7::PickFolderDialog(hwnd, L"Kayıt Klasörü Seç", p)) SetWindowTextW(st->saveDirEd, p.c_str());
         } else if (id == 4002) {
             std::wstring p = GetTxt(st->tempDirEd);
-            if (win7::PickFolderDialog(hwnd, L"Gecici Klasor Sec", p)) SetWindowTextW(st->tempDirEd, p.c_str());
+            if (win7::PickFolderDialog(hwnd, L"Geçici Klasör Seç", p)) SetWindowTextW(st->tempDirEd, p.c_str());
         } else if (id == 4010) {
             auto s = st->ctx->manager->GetSettingsSnapshot();
             int oldPort = s.browserBridgePort;
@@ -312,14 +338,16 @@ LRESULT CALLBACK BatchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->dpi = win7::GetWindowDpiSafe(hwnd);
         auto s = st->ctx->manager->GetSettingsSnapshot();
         st->res.Update(s.theme, st->dpi);
+        const auto& pal = st->res.Palette();
         win7::TrySetDarkTitleBar(hwnd, s.theme == AppTheme::Dark);
+        win7::TrySetWindowCaptionColor(hwnd, pal.bgPrimary, pal.textPrimary, pal.border);
         HFONT fn = st->res.FontNormal();
 
-        MakeLbl(hwnd, L"Her satira URL veya IDM kalibi yazin (ornek: https://site.com/parca_[01-25].zip):", 16, 14, 520, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Her satıra URL veya kalıp yazın (örnek: https://site.com/parca_[01-25].zip):", 16, 14, 520, 18, st->dpi, fn);
         st->urlsEdit = MakeEdit(hwnd, L"", 16, 38, 520, 210, st->dpi, fn,
             ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | WS_VSCROLL | ES_WANTRETURN, 4101);
-        st->countLbl = MakeLbl(hwnd, L"0 gecerli URL algilandi", 16, 254, 280, 20, st->dpi, fn);
-        MakeBtn(hwnd, L"Onizle", 436, 252, 100, 24, st->dpi, 4102);
+        st->countLbl = MakeLbl(hwnd, L"0 geçerli URL algılandı", 16, 254, 280, 20, st->dpi, fn);
+        MakeBtn(hwnd, L"Önizle", 436, 252, 100, 24, st->dpi, 4102);
 
         MakeLbl(hwnd, L"Hedef Kuyruk:", 16, 288, 100, 18, st->dpi, fn);
         st->queueCb = MakeCombo(hwnd, 120, 284, 180, 150, st->dpi, fn);
@@ -327,14 +355,15 @@ LRESULT CALLBACK BatchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (const auto& q : st->queues) SendMessageW(st->queueCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(str::ToWide(q.name).c_str()));
         if (!st->queues.empty()) SendMessageW(st->queueCb, CB_SETCURSEL, 0, 0);
 
-        st->startChk = MakeCheck(hwnd, L"Hemen baslat", 320, 287, 150, 20, st->dpi, fn, false);
+        st->startChk = MakeCheck(hwnd, L"Hemen başlat", 320, 287, 150, 20, st->dpi, fn, false);
 
-        MakeBtn(hwnd, L"Tumunu Ekle", 326, 326, 105, 30, st->dpi, 4110);
-        MakeBtn(hwnd, L"Iptal", 436, 326, 100, 30, st->dpi, 4111);
+        MakeBtn(hwnd, L"Tümünü Ekle", 326, 326, 105, 30, st->dpi, 4110);
+        MakeBtn(hwnd, L"İptal", 436, 326, 100, 30, st->dpi, 4111);
         return 0;
     }
     case WM_ERASEBKGND: { RECT rc{}; GetClientRect(hwnd, &rc); FillRect(reinterpret_cast<HDC>(wp), &rc, st->res.BrushPrimary()); return 1; }
-    case WM_CTLCOLORSTATIC: {
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
         HDC hdc = reinterpret_cast<HDC>(wp); SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, st->res.Palette().textPrimary);
         return reinterpret_cast<LRESULT>(st->res.BrushPrimary());
     }
@@ -351,11 +380,11 @@ LRESULT CALLBACK BatchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int id = LOWORD(wp);
         if (id == 4102 || (id == 4101 && HIWORD(wp) == EN_CHANGE)) {
             auto urls = batch::ParseUrlList(str::ToUtf8(GetTxt(st->urlsEdit)));
-            SetWindowTextW(st->countLbl, (std::to_wstring(urls.size()) + L" gecerli URL algilandi").c_str());
+            SetWindowTextW(st->countLbl, (std::to_wstring(urls.size()) + L" geçerli URL algılandı").c_str());
         } else if (id == 4110) {
             auto urls = batch::ParseUrlList(str::ToUtf8(GetTxt(st->urlsEdit)));
             if (urls.empty()) {
-                MessageBoxW(hwnd, L"Gecerli en az bir URL girin.", L"TurboDM", MB_OK | MB_ICONWARNING);
+                MessageBoxW(hwnd, L"Geçerli en az bir URL girin.", L"TurboDM", MB_OK | MB_ICONWARNING);
                 return 0;
             }
             int qi = static_cast<int>(SendMessageW(st->queueCb, CB_GETCURSEL, 0, 0));
@@ -384,10 +413,13 @@ struct GrabberState {
     HWND hwnd = nullptr;
     UINT dpi = 96;
     ThemeResources res;
+    HIMAGELIST rowImgList = nullptr;
     bool running = true;
     const ExternalGrabRequest* prefilled = nullptr;
 
     HWND urlEd = nullptr, presetCb = nullptr, depthCb = nullptr, sameDomChk = nullptr, scanBtn = nullptr, listLv = nullptr, statusLbl = nullptr;
+    std::vector<std::string> rawAllUrls;
+    std::vector<GrabbedLinkItem> allLinks;
     std::vector<GrabbedLinkItem> links;
     std::atomic<bool> cancelScan{ false };
     std::mutex thrMtx;
@@ -404,6 +436,7 @@ struct GrabberState {
 constexpr UINT WM_GRAB_DONE = WM_APP + 120;
 
 void PopulateGrabberList(GrabberState* st) {
+    SendMessageW(st->listLv, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(st->listLv);
     for (int i = 0; i < static_cast<int>(st->links.size()); ++i) {
         const auto& g = st->links[i];
@@ -421,7 +454,26 @@ void PopulateGrabberList(GrabberState* st) {
         ListView_SetItemText(st->listLv, i, 3, urlW.data());
         ListView_SetCheckState(st->listLv, i, g.isSelected ? TRUE : FALSE);
     }
-    SetWindowTextW(st->statusLbl, (std::to_wstring(st->links.size()) + L" oge listelendi").c_str());
+    SendMessageW(st->listLv, WM_SETREDRAW, TRUE, 0);
+    SetWindowTextW(st->statusLbl, (std::to_wstring(st->links.size()) + L" öğe listelendi").c_str());
+}
+
+void ApplyGrabberPresetFilter(GrabberState* st) {
+    int presetIdx = static_cast<int>(SendMessageW(st->presetCb, CB_GETCURSEL, 0, 0));
+    if (presetIdx < 0) presetIdx = 0;
+    auto preset = static_cast<GrabberFilterPreset>(presetIdx);
+
+    if (!st->rawAllUrls.empty()) {
+        st->links = SiteGrabberService::FilterLinks(st->rawAllUrls, preset);
+    } else if (preset == GrabberFilterPreset::All) {
+        st->links = st->allLinks;
+    } else {
+        std::vector<std::string> urls;
+        urls.reserve(st->allLinks.size());
+        for (const auto& item : st->allLinks) urls.push_back(item.url);
+        st->links = SiteGrabberService::FilterLinks(urls, preset);
+    }
+    PopulateGrabberList(st);
 }
 
 LRESULT CALLBACK GrabberWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -438,16 +490,18 @@ LRESULT CALLBACK GrabberWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->dpi = win7::GetWindowDpiSafe(hwnd);
         auto s = st->ctx->manager->GetSettingsSnapshot();
         st->res.Update(s.theme, st->dpi);
+        const auto& pal = st->res.Palette();
         win7::TrySetDarkTitleBar(hwnd, s.theme == AppTheme::Dark);
+        win7::TrySetWindowCaptionColor(hwnd, pal.bgPrimary, pal.textPrimary, pal.border);
         HFONT fn = st->res.FontNormal();
 
-        MakeLbl(hwnd, L"Web Sayfasi Adresi:", 14, 16, 130, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Web Sayfası Adresi:", 14, 16, 130, 18, st->dpi, fn);
         st->urlEd = MakeEdit(hwnd, st->prefilled ? str::ToWide(st->prefilled->pageUrl).c_str() : L"", 150, 13, 390, 24, st->dpi, fn);
         st->scanBtn = MakeBtn(hwnd, L"Siteyi Tara", 548, 13, 106, 25, st->dpi, 4201);
 
         MakeLbl(hwnd, L"Filtre:", 14, 48, 50, 18, st->dpi, fn);
         st->presetCb = MakeCombo(hwnd, 68, 45, 160, 180, st->dpi, fn, 4202);
-        const wchar_t* presets[7] = { L"Tumu", L"Video", L"Ses", L"Resimler", L"Arsivler", L"Belgeler", L"Programlar" };
+        const wchar_t* presets[7] = { L"Tümü", L"Video", L"Ses", L"Resimler", L"Arşivler", L"Belgeler", L"Programlar" };
         for (auto* p : presets) SendMessageW(st->presetCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p));
         SendMessageW(st->presetCb, CB_SETCURSEL, 0, 0);
 
@@ -456,7 +510,7 @@ LRESULT CALLBACK GrabberWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (auto* d : { L"0", L"1", L"2" }) SendMessageW(st->depthCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(d));
         SendMessageW(st->depthCb, CB_SETCURSEL, 0, 0);
 
-        st->sameDomChk = MakeCheck(hwnd, L"Sadece ayni alan adi", 386, 47, 175, 20, st->dpi, fn, true);
+        st->sameDomChk = MakeCheck(hwnd, L"Sadece aynı alan adı", 386, 47, 175, 20, st->dpi, fn, true);
 
         st->listLv = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
             WS_CHILD | WS_VISIBLE | LVS_REPORT,
@@ -464,31 +518,36 @@ LRESULT CALLBACK GrabberWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             win7::ScaleForDpi(640, st->dpi), win7::ScaleForDpi(290, st->dpi),
             hwnd, reinterpret_cast<HMENU>(4203), nullptr, nullptr);
         SendMessageW(st->listLv, WM_SETFONT, reinterpret_cast<WPARAM>(fn), TRUE);
-        ListView_SetExtendedListViewStyle(st->listLv, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-        ApplyControlDarkTheme(st->listLv, st->res.Palette());
+        ListView_SetExtendedListViewStyle(st->listLv, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        st->rowImgList = ImageList_Create(1, win7::ScaleForDpi(24, st->dpi), ILC_COLOR32, 1, 1);
+        ListView_SetImageList(st->listLv, st->rowImgList, LVSIL_SMALL);
+        ApplyControlDarkTheme(st->listLv, pal);
 
         struct Col { const wchar_t* n; int w; };
-        Col cols[4] = { { L"Dosya", 190 }, { L"Tur", 65 }, { L"Boyut", 80 }, { L"URL", 285 } };
+        Col cols[4] = { { L"Dosya", 190 }, { L"Tür", 65 }, { L"Boyut", 80 }, { L"URL", 285 } };
         for (int i = 0; i < 4; ++i) {
             LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH; c.cx = win7::ScaleForDpi(cols[i].w, st->dpi);
             c.pszText = const_cast<wchar_t*>(cols[i].n);
             ListView_InsertColumn(st->listLv, i, &c);
         }
 
-        st->statusLbl = MakeLbl(hwnd, L"Taramaya hazir.", 14, 378, 300, 18, st->dpi, fn);
-        MakeBtn(hwnd, L"Tumunu Sec", 14, 404, 100, 28, st->dpi, 4210);
-        MakeBtn(hwnd, L"Secimi Kaldir", 122, 404, 105, 28, st->dpi, 4211);
-        MakeBtn(hwnd, L"Secilenleri Indir", 420, 404, 130, 28, st->dpi, 4212);
+        st->statusLbl = MakeLbl(hwnd, L"Taramaya hazır.", 14, 378, 300, 18, st->dpi, fn);
+        MakeBtn(hwnd, L"Tümünü Seç", 14, 404, 100, 28, st->dpi, 4210);
+        MakeBtn(hwnd, L"Seçimi Kaldır", 122, 404, 105, 28, st->dpi, 4211);
+        MakeBtn(hwnd, L"Seçilenleri İndir", 420, 404, 130, 28, st->dpi, 4212);
         MakeBtn(hwnd, L"Kapat", 558, 404, 96, 28, st->dpi, 4213);
 
         if (st->prefilled && !st->prefilled->links.empty()) {
-            st->links = SiteGrabberService::FilterLinks(st->prefilled->links, GrabberFilterPreset::All);
+            st->rawAllUrls = st->prefilled->links;
+            st->allLinks = SiteGrabberService::FilterLinks(st->prefilled->links, GrabberFilterPreset::All);
+            st->links = st->allLinks;
             PopulateGrabberList(st);
         }
         return 0;
     }
     case WM_ERASEBKGND: { RECT rc{}; GetClientRect(hwnd, &rc); FillRect(reinterpret_cast<HDC>(wp), &rc, st->res.BrushPrimary()); return 1; }
-    case WM_CTLCOLORSTATIC: {
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
         HDC hdc = reinterpret_cast<HDC>(wp); SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, st->res.Palette().textPrimary);
         return reinterpret_cast<LRESULT>(st->res.BrushPrimary());
     }
@@ -503,22 +562,24 @@ LRESULT CALLBACK GrabberWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (id == 4201) {
+        int code = HIWORD(wp);
+        if (id == 4202 && code == CBN_SELCHANGE) {
+            ApplyGrabberPresetFilter(st);
+        } else if (id == 4201) {
             std::string url = str::Trim(str::ToUtf8(GetTxt(st->urlEd)));
-            if (!str::IsHttpUrl(url)) { SetWindowTextW(st->statusLbl, L"Gecersiz URL!"); return 0; }
+            if (!str::IsHttpUrl(url)) { SetWindowTextW(st->statusLbl, L"Geçersiz URL!"); return 0; }
             st->JoinScan();
             st->cancelScan.store(false);
             EnableWindow(st->scanBtn, FALSE);
-            SetWindowTextW(st->statusLbl, L"Sayfa taraniyor...");
-            int presetIdx = static_cast<int>(SendMessageW(st->presetCb, CB_GETCURSEL, 0, 0));
+            SetWindowTextW(st->statusLbl, L"Sayfa taranıyor...");
             int depth = static_cast<int>(SendMessageW(st->depthCb, CB_GETCURSEL, 0, 0));
             bool sameDom = (SendMessageW(st->sameDomChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
             auto settings = st->ctx->manager->GetSettingsSnapshot();
             HWND dlg = hwnd;
             std::lock_guard<std::mutex> lk(st->thrMtx);
-            st->scanThread = std::thread([st, dlg, url, settings, presetIdx, depth, sameDom]() {
+            st->scanThread = std::thread([st, dlg, url, settings, depth, sameDom]() {
                 auto* res = new std::vector<GrabbedLinkItem>(
-                    SiteGrabberService::Grab(url, settings, static_cast<GrabberFilterPreset>(presetIdx),
+                    SiteGrabberService::Grab(url, settings, GrabberFilterPreset::All,
                         "", depth, sameDom, false, nullptr, &st->cancelScan));
                 if (!st->cancelScan.load() && IsWindow(dlg))
                     PostMessageW(dlg, WM_GRAB_DONE, 0, reinterpret_cast<LPARAM>(res));
@@ -550,13 +611,21 @@ LRESULT CALLBACK GrabberWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::unique_ptr<std::vector<GrabbedLinkItem>> got(reinterpret_cast<std::vector<GrabbedLinkItem>*>(lp));
         EnableWindow(st->scanBtn, TRUE);
         if (got) {
-            st->links = std::move(*got);
-            PopulateGrabberList(st);
+            st->rawAllUrls.clear();
+            st->allLinks = std::move(*got);
+            ApplyGrabberPresetFilter(st);
         }
         return 0;
     }
     case WM_CLOSE: st->running = false; DestroyWindow(hwnd); return 0;
-    case WM_DESTROY: st->JoinScan(); st->running = false; return 0;
+    case WM_DESTROY:
+        st->JoinScan();
+        if (st->rowImgList) {
+            ImageList_Destroy(st->rowImgList);
+            st->rowImgList = nullptr;
+        }
+        st->running = false;
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -607,7 +676,9 @@ LRESULT CALLBACK SchedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->dpi = win7::GetWindowDpiSafe(hwnd);
         auto s = st->ctx->manager->GetSettingsSnapshot();
         st->res.Update(s.theme, st->dpi);
+        const auto& pal = st->res.Palette();
         win7::TrySetDarkTitleBar(hwnd, s.theme == AppTheme::Dark);
+        win7::TrySetWindowCaptionColor(hwnd, pal.bgPrimary, pal.textPrimary, pal.border);
         HFONT fn = st->res.FontNormal();
 
         MakeLbl(hwnd, L"Kuyruklar:", 14, 14, 150, 18, st->dpi, fn);
@@ -622,18 +693,18 @@ LRESULT CALLBACK SchedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MakeBtn(hwnd, L"Sil", 106, 266, 88, 26, st->dpi, 4303);
 
         int x = 210, y = 36;
-        MakeLbl(hwnd, L"Kuyruk Adi:", x, y + 3, 100, 18, st->dpi, fn);
-        st->nameEd = MakeEdit(hwnd, L"", x + 110, y, 220, 24, st->dpi, fn);
+        MakeLbl(hwnd, L"Kuyruk Adı:", x, y + 3, 100, 18, st->dpi, fn);
+        st->nameEd = MakeEdit(hwnd, L"", x + 110, y, 265, 24, st->dpi, fn);
         y += 32;
 
-        MakeLbl(hwnd, L"Es Zamanli Indirme (1-10):", x, y + 3, 180, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Eş Zamanlı İndirme (1-10):", x, y + 3, 185, 18, st->dpi, fn);
         st->maxConcEd = MakeEdit(hwnd, L"3", x + 190, y, 60, 24, st->dpi, fn, ES_NUMBER);
         y += 34;
 
-        st->schedChk = MakeCheck(hwnd, L"Zamanlanmis baslatma aktif", x, y, 260, 20, st->dpi, fn, false);
+        st->schedChk = MakeCheck(hwnd, L"Zamanlanmış başlatma aktif", x, y, 260, 20, st->dpi, fn, false);
         y += 28;
 
-        MakeLbl(hwnd, L"Baslama Saati (SS:DD):", x, y + 3, 160, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Başlama Saati (SS:DD):", x, y + 3, 160, 18, st->dpi, fn);
         st->startHourEd = MakeEdit(hwnd, L"2", x + 165, y, 40, 24, st->dpi, fn, ES_NUMBER);
         st->startMinEd = MakeEdit(hwnd, L"0", x + 212, y, 40, 24, st->dpi, fn, ES_NUMBER);
         y += 30;
@@ -643,24 +714,24 @@ LRESULT CALLBACK SchedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->stopMinEd = MakeEdit(hwnd, L"0", x + 212, y, 40, 24, st->dpi, fn, ES_NUMBER);
         y += 34;
 
-        MakeLbl(hwnd, L"Aktif Gunler:", x, y, 100, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"Aktif Günler:", x, y, 100, 18, st->dpi, fn);
         y += 22;
-        const wchar_t* dNames[7] = { L"Paz", L"Pzt", L"Sal", L"Car", L"Per", L"Cum", L"Cmt" };
+        const wchar_t* dNames[7] = { L"Paz", L"Pzt", L"Sal", L"Çar", L"Per", L"Cum", L"Cmt" };
         for (int i = 0; i < 7; ++i) {
-            st->dayChk[i] = MakeCheck(hwnd, dNames[i], x + i * 48, y, 46, 20, st->dpi, fn, true);
+            st->dayChk[i] = MakeCheck(hwnd, dNames[i], x + i * 52, y, 48, 20, st->dpi, fn, true);
         }
         y += 32;
 
-        MakeLbl(hwnd, L"Kuyruk Bitis Islemi:", x, y + 3, 140, 18, st->dpi, fn);
-        st->compCb = MakeCombo(hwnd, x + 145, y, 190, 150, st->dpi, fn);
-        for (auto* a : { L"Hicbir sey", L"Dosyayi ac", L"Klasoru ac", L"Cik", L"Uyut", L"Kapat" })
+        MakeLbl(hwnd, L"Kuyruk Bitiş İşlemi:", x, y + 3, 140, 18, st->dpi, fn);
+        st->compCb = MakeCombo(hwnd, x + 145, y, 210, 150, st->dpi, fn);
+        for (auto* a : { L"Hiçbir şey", L"Dosyayı aç", L"Klasörü aç", L"Çık", L"Uyut", L"Kapat" })
             SendMessageW(st->compCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(a));
         y += 42;
 
-        MakeBtn(hwnd, L"Kaydet", x, y, 95, 28, st->dpi, 4310);
-        MakeBtn(hwnd, L"Kuyrugu Baslat", x + 102, y, 118, 28, st->dpi, 4311);
-        MakeBtn(hwnd, L"Durdur", x + 226, y, 80, 28, st->dpi, 4312);
-        MakeBtn(hwnd, L"Kapat", 460, y, 82, 28, st->dpi, 4313);
+        MakeBtn(hwnd, L"Kaydet", x, y, 88, 28, st->dpi, 4310);
+        MakeBtn(hwnd, L"Kuyruğu Başlat", x + 96, y, 124, 28, st->dpi, 4311);
+        MakeBtn(hwnd, L"Durdur", x + 228, y, 74, 28, st->dpi, 4312);
+        MakeBtn(hwnd, L"Kapat", x + 310, y, 76, 28, st->dpi, 4313);
 
         st->queues = st->ctx->manager->GetQueuesSnapshot();
         for (const auto& q : st->queues)
@@ -670,7 +741,8 @@ LRESULT CALLBACK SchedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_ERASEBKGND: { RECT rc{}; GetClientRect(hwnd, &rc); FillRect(reinterpret_cast<HDC>(wp), &rc, st->res.BrushPrimary()); return 1; }
-    case WM_CTLCOLORSTATIC: {
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
         HDC hdc = reinterpret_cast<HDC>(wp); SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, st->res.Palette().textPrimary);
         return reinterpret_cast<LRESULT>(st->res.BrushPrimary());
     }
@@ -712,7 +784,8 @@ LRESULT CALLBACK SchedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == 4310 || id == 4311 || id == 4312) {
             if (st->selIdx >= 0 && st->selIdx < static_cast<int>(st->queues.size())) {
                 auto q = st->queues[st->selIdx];
-                q.name = str::Trim(str::ToUtf8(GetTxt(st->nameEd)));
+                std::string newName = str::Trim(str::ToUtf8(GetTxt(st->nameEd)));
+                if (!newName.empty()) q.name = newName;
                 q.maxConcurrent = std::clamp(_wtoi(GetTxt(st->maxConcEd).c_str()), 1, 10);
                 q.scheduleEnabled = (SendMessageW(st->schedChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 q.startHour = std::clamp(_wtoi(GetTxt(st->startHourEd).c_str()), 0, 23);
@@ -726,6 +799,11 @@ LRESULT CALLBACK SchedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::max(0, static_cast<int>(SendMessageW(st->compCb, CB_GETCURSEL, 0, 0))));
                 st->ctx->manager->UpdateQueue(q);
                 st->queues[st->selIdx] = q;
+
+                SendMessageW(st->qList, LB_DELETESTRING, st->selIdx, 0);
+                SendMessageW(st->qList, LB_INSERTSTRING, st->selIdx, reinterpret_cast<LPARAM>(str::ToWide(q.name).c_str()));
+                SendMessageW(st->qList, LB_SETCURSEL, st->selIdx, 0);
+
                 if (id == 4311) st->ctx->manager->StartQueue(q.id);
                 if (id == 4312) st->ctx->manager->StopQueue(q.id);
             }
@@ -741,6 +819,8 @@ LRESULT CALLBACK SchedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ======================= 5. FILE PROPERTIES DIALOG =======================
+constexpr UINT WM_HASH_DONE = WM_APP + 130;
+
 struct PropsState {
     UiContext* ctx = nullptr;
     std::string itemId;
@@ -749,7 +829,17 @@ struct PropsState {
     ThemeResources res;
     bool running = true;
 
-    HWND urlEd = nullptr, md5Lbl = nullptr, shaLbl = nullptr;
+    HWND urlEd = nullptr, md5Lbl = nullptr, shaLbl = nullptr, hashBtn = nullptr;
+    std::atomic<bool> cancelHash{ false };
+    std::mutex thrMtx;
+    std::thread hashThread;
+
+    void JoinHash() {
+        cancelHash.store(true);
+        std::thread t;
+        { std::lock_guard<std::mutex> lk(thrMtx); t = std::move(hashThread); }
+        if (t.joinable()) t.join();
+    }
 };
 
 LRESULT CALLBACK PropsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -766,21 +856,23 @@ LRESULT CALLBACK PropsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->dpi = win7::GetWindowDpiSafe(hwnd);
         auto s = st->ctx->manager->GetSettingsSnapshot();
         st->res.Update(s.theme, st->dpi);
+        const auto& pal = st->res.Palette();
         win7::TrySetDarkTitleBar(hwnd, s.theme == AppTheme::Dark);
+        win7::TrySetWindowCaptionColor(hwnd, pal.bgPrimary, pal.textPrimary, pal.border);
         HFONT fn = st->res.FontNormal();
 
         DownloadItem d;
         st->ctx->manager->TryGetItemSnapshot(st->itemId, d);
 
         int y = 16;
-        MakeLbl(hwnd, str::ToWide("Dosya Adi: " + d.fileName).c_str(), 16, y, 480, 20, st->dpi, st->res.FontBold());
+        MakeLbl(hwnd, str::ToWide("Dosya Adı: " + d.fileName).c_str(), 16, y, 480, 20, st->dpi, st->res.FontBold());
         y += 26;
-        MakeLbl(hwnd, str::ToWide("Durum: " + classify::StatusName(d.status) + "  |  Boyut: " +
+        MakeLbl(hwnd, str::ToWide("Durum: " + classify::StatusName(d.status) + "  \xE2\x80\xA2  Boyut: " +
             classify::FormatBytes(d.totalBytes)).c_str(), 16, y, 480, 18, st->dpi, fn);
         y += 24;
-        MakeLbl(hwnd, str::ToWide("Kayit Yolu: " + d.DestinationPath()).c_str(), 16, y, 480, 18, st->dpi, fn);
+        MakeLbl(hwnd, str::ToWide("Kayıt Yolu: " + d.DestinationPath()).c_str(), 16, y, 480, 18, st->dpi, fn);
         y += 28;
-        MakeLbl(hwnd, L"Indirme Adresi (Yenilemek icin duzenleyebilirsiniz):", 16, y, 480, 18, st->dpi, fn);
+        MakeLbl(hwnd, L"İndirme Adresi (Yenilemek için düzenleyebilirsiniz):", 16, y, 480, 18, st->dpi, fn);
         y += 20;
         st->urlEd = MakeEdit(hwnd, str::ToWide(d.EffectiveUrl()).c_str(), 16, y, 365, 24, st->dpi, fn);
         MakeBtn(hwnd, L"Adresi Yenile", 390, y, 108, 24, st->dpi, 4401);
@@ -791,8 +883,8 @@ LRESULT CALLBACK PropsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->shaLbl = MakeLbl(hwnd, str::ToWide("SHA-256: " + (d.sha256.empty() ? "--" : d.sha256)).c_str(), 16, y, 480, 20, st->dpi, st->res.FontMono());
         y += 32;
 
-        MakeBtn(hwnd, L"Checksum Hesapla", 16, y, 145, 28, st->dpi, 4402);
-        MakeBtn(hwnd, L"Klasoru Ac", 170, y, 110, 28, st->dpi, 4403);
+        st->hashBtn = MakeBtn(hwnd, L"Checksum Hesapla", 16, y, 145, 28, st->dpi, 4402);
+        MakeBtn(hwnd, L"Klasörü Aç", 170, y, 110, 28, st->dpi, 4403);
         MakeBtn(hwnd, L"Kapat", 398, y, 100, 28, st->dpi, 4404);
         return 0;
     }
@@ -815,19 +907,28 @@ LRESULT CALLBACK PropsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == 4401) {
             std::string newUrl = str::Trim(str::ToUtf8(GetTxt(st->urlEd)));
             if (st->ctx->manager->RefreshUrl(st->itemId, newUrl))
-                MessageBoxW(hwnd, L"Indirme baglantisi guncellendi.", L"TurboDM", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(hwnd, L"İndirme bağlantısı güncellendi.", L"TurboDM", MB_OK | MB_ICONINFORMATION);
             else
-                MessageBoxW(hwnd, L"Gecerli HTTP/HTTPS URL girin.", L"TurboDM", MB_OK | MB_ICONWARNING);
+                MessageBoxW(hwnd, L"Geçerli HTTP/HTTPS URL girin.", L"TurboDM", MB_OK | MB_ICONWARNING);
         } else if (id == 4402) {
             DownloadItem d;
             if (st->ctx->manager->TryGetItemSnapshot(st->itemId, d)) {
-                auto c = crypto::ComputeFileChecksums(str::ToWide(d.DestinationPath()));
-                if (c.ok) {
-                    SetWindowTextW(st->md5Lbl, str::ToWide("MD5: " + c.md5).c_str());
-                    SetWindowTextW(st->shaLbl, str::ToWide("SHA-256: " + c.sha256).c_str());
-                } else {
-                    MessageBoxW(hwnd, L"Tamamlanmis dosya bulunamadi.", L"TurboDM", MB_OK | MB_ICONWARNING);
-                }
+                st->JoinHash();
+                st->cancelHash.store(false);
+                EnableWindow(st->hashBtn, FALSE);
+                SetWindowTextW(st->md5Lbl, L"MD5: Hesaplanıyor...");
+                SetWindowTextW(st->shaLbl, L"SHA-256: Hesaplanıyor...");
+                std::wstring pathW = str::ToWide(d.DestinationPath());
+                HWND dlg = hwnd;
+                std::lock_guard<std::mutex> lk(st->thrMtx);
+                st->hashThread = std::thread([st, dlg, pathW]() {
+                    auto* c = new crypto::FileChecksums(crypto::ComputeFileChecksums(pathW, &st->cancelHash));
+                    if (!st->cancelHash.load() && IsWindow(dlg)) {
+                        PostMessageW(dlg, WM_HASH_DONE, 0, reinterpret_cast<LPARAM>(c));
+                    } else {
+                        delete c;
+                    }
+                });
             }
         } else if (id == 4403) {
             DownloadItem d;
@@ -838,8 +939,21 @@ LRESULT CALLBACK PropsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_HASH_DONE: {
+        std::unique_ptr<crypto::FileChecksums> c(reinterpret_cast<crypto::FileChecksums*>(lp));
+        EnableWindow(st->hashBtn, TRUE);
+        if (c && c->ok) {
+            SetWindowTextW(st->md5Lbl, str::ToWide("MD5: " + c->md5).c_str());
+            SetWindowTextW(st->shaLbl, str::ToWide("SHA-256: " + c->sha256).c_str());
+        } else {
+            SetWindowTextW(st->md5Lbl, L"MD5: --");
+            SetWindowTextW(st->shaLbl, L"SHA-256: --");
+            MessageBoxW(hwnd, L"Tamamlanmış dosya bulunamadı.", L"TurboDM", MB_OK | MB_ICONWARNING);
+        }
+        return 0;
+    }
     case WM_CLOSE: st->running = false; DestroyWindow(hwnd); return 0;
-    case WM_DESTROY: st->running = false; return 0;
+    case WM_DESTROY: st->JoinHash(); st->running = false; return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -868,7 +982,9 @@ LRESULT CALLBACK ExtWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->dpi = win7::GetWindowDpiSafe(hwnd);
         auto s = st->ctx->manager->GetSettingsSnapshot();
         st->res.Update(s.theme, st->dpi);
+        const auto& pal = st->res.Palette();
         win7::TrySetDarkTitleBar(hwnd, s.theme == AppTheme::Dark);
+        win7::TrySetWindowCaptionColor(hwnd, pal.bgPrimary, pal.textPrimary, pal.border);
         HFONT fn = st->res.FontNormal();
 
         st->extDir = str::ToWide(str::PathCombineUtf8(str::ToUtf8(win7::GetExecutableDir()), "TarayiciEklentisi"));
@@ -879,19 +995,19 @@ LRESULT CALLBACK ExtWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         bool active = st->ctx->bridge && st->ctx->bridge->IsListening();
         int port = st->ctx->bridge ? st->ctx->bridge->GetPort() : s.browserBridgePort;
 
-        MakeLbl(hwnd, L"Chrome / Edge / Brave Tarayici Eklentisi Kurulumu", 16, 14, 480, 22, st->dpi, st->res.FontTitle());
-        MakeLbl(hwnd, str::ToWide("Yerel Kopru Durumu: " + std::string(active ? "Aktif" : "Kapali") +
+        MakeLbl(hwnd, L"Chrome / Edge / Brave Tarayıcı Eklentisi Kurulumu", 16, 14, 480, 22, st->dpi, st->res.FontTitle());
+        MakeLbl(hwnd, str::ToWide("Yerel Köprü Durumu: " + std::string(active ? "Aktif" : "Kapalı") +
             " (http://127.0.0.1:" + std::to_string(port) + ")").c_str(), 16, 44, 480, 18, st->dpi, fn);
-        MakeLbl(hwnd, (L"Eklenti Klasoru: " + st->extDir).c_str(), 16, 68, 480, 18, st->dpi, fn);
+        MakeLbl(hwnd, (L"Eklenti Klasörü: " + st->extDir).c_str(), 16, 68, 480, 18, st->dpi, fn);
         MakeLbl(hwnd,
-            L"1. Chrome veya Edge'de adres cubuguna chrome://extensions yazin.\r\n"
-            L"2. Sag ustten 'Gelistirici modu'nu acin.\r\n"
-            L"3. 'Paketlenmemis oge yukle' butonuna basin.\r\n"
-            L"4. Asagidaki butondan acilan TarayiciEklentisi klasorunu secin.\r\n"
-            L"YouTube'da videonun sag ustunde TurboDM Indir butonu gorunur.",
+            L"1. Chrome veya Edge'de adres çubuğuna chrome://extensions yazın.\r\n"
+            L"2. Sağ üstten 'Geliştirici modu'nu açın.\r\n"
+            L"3. 'Paketlenmemiş öğe yükle' butonuna basın.\r\n"
+            L"4. Aşağıdaki butondan açılan TarayiciEklentisi klasörünü seçin.\r\n"
+            L"YouTube'da videonun sağ üstünde TurboDM İndir butonu görünür.",
             16, 98, 480, 95, st->dpi, fn);
 
-        MakeBtn(hwnd, L"Eklenti Klasorunu Ac", 16, 206, 170, 30, st->dpi, 4501);
+        MakeBtn(hwnd, L"Eklenti Klasörünü Aç", 16, 206, 175, 30, st->dpi, 4501);
         MakeBtn(hwnd, L"Kapat", 398, 206, 100, 30, st->dpi, 4502);
         return 0;
     }
@@ -924,7 +1040,44 @@ struct BasketState {
     UINT dpi = 96;
     ThemeResources res;
     std::wstring speedText = L"0 B/s";
+    int activeCount = 0;
 };
+
+void ApplyBasketRoundRgn(HWND hwnd, UINT dpi) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int r = win7::ScaleForDpi(14, dpi);
+    HRGN rgn = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, r, r);
+    SetWindowRgn(hwnd, rgn, TRUE);
+}
+
+void OpenAddFromBasket(BasketState* st) {
+    ExternalDownloadRequest req;
+    std::string clip = str::Trim(str::ToUtf8(win7::TryGetClipboardText()));
+    if (str::IsHttpUrl(clip)) req.url = clip;
+    ShowAddDownloadDialog(st->ctx, nullptr, req);
+}
+
+void ShowBasketContextMenu(BasketState* st, POINT pt) {
+    HMENU pm = CreatePopupMenu();
+    AppendMenuW(pm, MF_STRING, 4601, L"TurboDM'yi Göster");
+    AppendMenuW(pm, MF_STRING, 4602, L"Yeni İndirme Ekle...");
+    AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(pm, MF_STRING, 4603, L"Bırakma Kutusunu Gizle");
+    SetForegroundWindow(st->hwnd);
+    int cmd = TrackPopupMenu(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, st->hwnd, nullptr);
+    DestroyMenu(pm);
+    if (cmd == 4601 && st->ctx->mainHwnd && IsWindow(st->ctx->mainHwnd)) {
+        PostMessageW(st->ctx->mainHwnd, WM_APP_SHOW_MAIN, 0, 0);
+    } else if (cmd == 4602) {
+        OpenAddFromBasket(st);
+    } else if (cmd == 4603) {
+        auto s = st->ctx->manager->GetSettingsSnapshot();
+        s.showDropBasket = false;
+        st->ctx->manager->UpdateSettings(s);
+        ToggleDropBasketWindow(st->ctx, false);
+    }
+}
 
 LRESULT CALLBACK BasketWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<BasketState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -940,18 +1093,31 @@ LRESULT CALLBACK BasketWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->dpi = win7::GetWindowDpiSafe(hwnd);
         st->res.Update(st->ctx->manager->GetSettingsSnapshot().theme, st->dpi);
         DragAcceptFiles(hwnd, TRUE);
+        ApplyBasketRoundRgn(hwnd, st->dpi);
         return 0;
+
+    case WM_SIZE:
+        ApplyBasketRoundRgn(hwnd, st->dpi);
+        return 0;
+
+    case WM_ERASEBKGND:
+        return 1;
 
     case WM_NCHITTEST: {
         LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
         return hit == HTCLIENT ? HTCAPTION : hit;
     }
 
-    case WM_LBUTTONDBLCLK: {
-        ExternalDownloadRequest req;
-        std::string clip = str::Trim(str::ToUtf8(win7::TryGetClipboardText()));
-        if (str::IsHttpUrl(clip)) req.url = clip;
-        ShowAddDownloadDialog(st->ctx, nullptr, req);
+    case WM_LBUTTONDBLCLK:
+    case WM_NCLBUTTONDBLCLK:
+        OpenAddFromBasket(st);
+        return 0;
+
+    case WM_RBUTTONUP:
+    case WM_NCRBUTTONUP: {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ShowBasketContextMenu(st, pt);
         return 0;
     }
 
@@ -962,10 +1128,14 @@ LRESULT CALLBACK BasketWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             wchar_t path[MAX_PATH]{};
             DragQueryFileW(hd, i, path, MAX_PATH);
             std::wstring p(path);
-            if (str::StartsWithIgnoreCase(str::ToUtf8(p), "http://") ||
-                str::StartsWithIgnoreCase(str::ToUtf8(p), "https://")) {
+            std::string utf = str::ToUtf8(p);
+            if (str::IsHttpUrl(utf)) {
                 ExternalDownloadRequest req;
-                req.url = str::ToUtf8(p);
+                req.url = utf;
+                ShowAddDownloadDialog(st->ctx, nullptr, req);
+            } else if (auto u = TryExtractUrlShortcut(p); !u.empty()) {
+                ExternalDownloadRequest req;
+                req.url = u;
                 ShowAddDownloadDialog(st->ctx, nullptr, req);
             }
         }
@@ -978,25 +1148,61 @@ LRESULT CALLBACK BasketWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        FillRect(hdc, &rc, st->res.BrushSurface());
-        HPEN pen = CreatePen(PS_SOLID, 2, st->res.Palette().accent);
-        HGDIOBJ oldP = SelectObject(hdc, pen);
-        HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
-        SelectObject(hdc, oldB);
-        SelectObject(hdc, oldP);
-        DeleteObject(pen);
+        int W = rc.right - rc.left;
+        int H = rc.bottom - rc.top;
+        if (W > 0 && H > 0) {
+            auto S = [&](int px) { return win7::ScaleForDpi(px, st->dpi); };
+            const auto& pal = st->res.Palette();
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, W, H);
+            HGDIOBJ oldBmp = SelectObject(mem, bmp);
 
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, st->res.Palette().accent);
-        SelectObject(hdc, st->res.FontBold());
-        RECT topRc = rc; topRc.top += win7::ScaleForDpi(10, st->dpi); topRc.bottom = topRc.top + win7::ScaleForDpi(20, st->dpi);
-        DrawTextW(hdc, L"TurboDM C++", -1, &topRc, DT_CENTER | DT_SINGLELINE);
+            FillRect(mem, &rc, st->res.BrushCard());
 
-        SetTextColor(hdc, st->res.Palette().textPrimary);
-        SelectObject(hdc, st->res.FontNormal());
-        RECT spdRc = rc; spdRc.top = topRc.bottom + win7::ScaleForDpi(4, st->dpi);
-        DrawTextW(hdc, st->speedText.c_str(), -1, &spdRc, DT_CENTER | DT_SINGLELINE);
+            Gdiplus::Graphics g(mem);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+            // Top gradient accent strip
+            Gdiplus::LinearGradientBrush strip(
+                Gdiplus::PointF(0.0f, 0.0f), Gdiplus::PointF(static_cast<float>(W), 0.0f),
+                Gdiplus::Color(255, GetRValue(pal.accent), GetGValue(pal.accent), GetBValue(pal.accent)),
+                Gdiplus::Color(255, GetRValue(pal.accentSecondary), GetGValue(pal.accentSecondary), GetBValue(pal.accentSecondary)));
+            g.FillRectangle(&strip, 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(S(4)));
+
+            // Download badge on left
+            float cx = static_cast<float>(S(24));
+            float cy = static_cast<float>(H) * 0.5f + S(2);
+            Gdiplus::SolidBrush badge(Gdiplus::Color(38, GetRValue(pal.accent), GetGValue(pal.accent), GetBValue(pal.accent)));
+            g.FillEllipse(&badge, cx - S(13), cy - S(13), static_cast<float>(S(26)), static_cast<float>(S(26)));
+            Gdiplus::Pen ap(Gdiplus::Color(255, GetRValue(pal.accent), GetGValue(pal.accent), GetBValue(pal.accent)), 2.0f);
+            ap.SetStartCap(Gdiplus::LineCapRound);
+            ap.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawLine(&ap, cx, cy - 6.0f, cx, cy + 4.0f);
+            g.DrawLine(&ap, cx - 4.0f, cy, cx, cy + 4.0f);
+            g.DrawLine(&ap, cx + 4.0f, cy, cx, cy + 4.0f);
+            g.DrawLine(&ap, cx - 5.5f, cy + 7.0f, cx + 5.5f, cy + 7.0f);
+
+            // Outer border
+            Gdiplus::Pen bd(Gdiplus::Color(220, GetRValue(pal.border), GetGValue(pal.border), GetBValue(pal.border)), 1.5f);
+            g.DrawRectangle(&bd, 0.5f, 0.5f, static_cast<float>(W) - 1.5f, static_cast<float>(H) - 1.5f);
+
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, pal.accent);
+            HGDIOBJ oldF = SelectObject(mem, st->res.FontBold());
+            RECT topRc{ S(44), S(10), W - S(10), S(28) };
+            DrawTextW(mem, L"TurboDM", -1, &topRc, DT_LEFT | DT_SINGLELINE);
+
+            SetTextColor(mem, st->activeCount > 0 ? pal.success : pal.textPrimary);
+            SelectObject(mem, st->res.FontSmall());
+            RECT spdRc{ S(44), S(30), W - S(10), H - S(6) };
+            DrawTextW(mem, st->speedText.c_str(), -1, &spdRc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(mem, oldF);
+
+            BitBlt(hdc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -1030,9 +1236,9 @@ bool ShowSettingsDialog(UiContext* ctx, HWND owner) {
     auto* st = new SettingsState();
     st->ctx = ctx;
     UINT dpi = win7::GetWindowDpiSafe(owner);
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppSettingsClass", L"Secenekler / Ayarlar",
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppSettingsClass", L"Seçenekler / Ayarlar",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0,
-        win7::ScaleForDpi(540, dpi), win7::ScaleForDpi(540, dpi),
+        win7::ScaleForDpi(540, dpi), win7::ScaleForDpi(545, dpi),
         owner, nullptr, GetModuleHandleW(nullptr), st);
     if (!hwnd) { delete st; return false; }
     RunModalLoop(hwnd, owner, st);
@@ -1046,7 +1252,7 @@ void ShowBatchDownloadDialog(UiContext* ctx, HWND owner) {
     auto* st = new BatchState();
     st->ctx = ctx;
     UINT dpi = win7::GetWindowDpiSafe(owner);
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppBatchClass", L"Toplu Indirme",
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppBatchClass", L"Toplu İndirme",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0,
         win7::ScaleForDpi(568, dpi), win7::ScaleForDpi(410, dpi),
         owner, nullptr, GetModuleHandleW(nullptr), st);
@@ -1061,7 +1267,7 @@ void ShowSiteGrabberDialog(UiContext* ctx, HWND owner, const ExternalGrabRequest
     st->ctx = ctx;
     st->prefilled = prefilled;
     UINT dpi = win7::GetWindowDpiSafe(owner);
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppGrabberClass", L"Site Yakalayici",
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppGrabberClass", L"Site Yakalayıcı",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0,
         win7::ScaleForDpi(684, dpi), win7::ScaleForDpi(486, dpi),
         owner, nullptr, GetModuleHandleW(nullptr), st);
@@ -1075,9 +1281,9 @@ void ShowSchedulerQueuesDialog(UiContext* ctx, HWND owner) {
     auto* st = new SchedState();
     st->ctx = ctx;
     UINT dpi = win7::GetWindowDpiSafe(owner);
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppSchedClass", L"Zamanlayici ve Kuyruklar",
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppSchedClass", L"Zamanlayıcı ve Kuyruklar",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0,
-        win7::ScaleForDpi(576, dpi), win7::ScaleForDpi(415, dpi),
+        win7::ScaleForDpi(620, dpi), win7::ScaleForDpi(420, dpi),
         owner, nullptr, GetModuleHandleW(nullptr), st);
     if (!hwnd) { delete st; return; }
     RunModalLoop(hwnd, owner, st);
@@ -1090,7 +1296,7 @@ void ShowPropertiesDialog(UiContext* ctx, HWND owner, const std::string& itemId)
     st->ctx = ctx;
     st->itemId = itemId;
     UINT dpi = win7::GetWindowDpiSafe(owner);
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppPropsClass", L"Dosya Ozellikleri",
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppPropsClass", L"Dosya Özellikleri",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0,
         win7::ScaleForDpi(528, dpi), win7::ScaleForDpi(320, dpi),
         owner, nullptr, GetModuleHandleW(nullptr), st);
@@ -1104,9 +1310,9 @@ void ShowBrowserExtensionDialog(UiContext* ctx, HWND owner) {
     auto* st = new ExtState();
     st->ctx = ctx;
     UINT dpi = win7::GetWindowDpiSafe(owner);
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppExtClass", L"Tarayici Eklentisi Kurulumu",
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"TurboDMCppExtClass", L"Tarayıcı Eklentisi Kurulumu",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0,
-        win7::ScaleForDpi(528, dpi), win7::ScaleForDpi(290, dpi),
+        win7::ScaleForDpi(528, dpi), win7::ScaleForDpi(295, dpi),
         owner, nullptr, GetModuleHandleW(nullptr), st);
     if (!hwnd) { delete st; return; }
     RunModalLoop(hwnd, owner, st);
@@ -1130,8 +1336,8 @@ void ToggleDropBasketWindow(UiContext* ctx, bool show) {
     auto* st = new BasketState();
     st->ctx = ctx;
     UINT dpi = win7::GetWindowDpiSafe(ctx->mainHwnd);
-    int w = win7::ScaleForDpi(150, dpi);
-    int h = win7::ScaleForDpi(62, dpi);
+    int w = win7::ScaleForDpi(164, dpi);
+    int h = win7::ScaleForDpi(60, dpi);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int x = work.right - w - win7::ScaleForDpi(24, dpi);
@@ -1151,7 +1357,11 @@ void RefreshDropBasketWindow(UiContext* ctx) {
     if (!st) return;
     auto [act, spd] = ctx->manager->GetLiveStats();
     auto settings = ctx->manager->GetSettingsSnapshot();
-    st->res.Update(settings.theme, st->dpi);
+    bool wantDark = (settings.theme == AppTheme::Dark);
+    if (st->res.Palette().isDark != wantDark) {
+        st->res.Update(settings.theme, st->dpi);
+    }
+    st->activeCount = act;
     st->speedText = str::ToWide(classify::FormatSpeed(spd) + (act > 0 ? (" (" + std::to_string(act) + ")") : ""));
     InvalidateRect(ctx->dropBasketHwnd, nullptr, FALSE);
 }

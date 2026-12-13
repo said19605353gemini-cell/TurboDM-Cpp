@@ -30,6 +30,8 @@ private:
     std::atomic<int> port_{ 49271 };
     std::atomic<bool> listening_{ false };
     std::atomic<bool> stopRequested_{ false };
+    std::atomic<int> activeClients_{ 0 };
+    bool wsaStarted_ = false;
     uintptr_t listenSock_ = static_cast<uintptr_t>(-1);
     std::thread acceptThread_;
     std::string lastError_;

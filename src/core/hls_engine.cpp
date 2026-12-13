@@ -137,13 +137,14 @@ bool DownloadBytesWithRetry(
     const AppSettings& settings,
     const std::atomic<bool>& cancel,
     std::vector<uint8_t>& bytesOut,
-    std::string& errOut) {
+    std::string& errOut,
+    const std::shared_ptr<http::CancelHandle>& cancelHandle = nullptr) {
 
     int maxRetries = std::clamp(settings.maxRetries, 1, 10);
     for (int a = 1; a <= maxRetries; ++a) {
-        if (cancel.load()) return false;
+        if (cancel.load() || (cancelHandle && cancelHandle->cancelled.load())) return false;
         auto req = http::BuildRequestFromItem("GET", url, &tpl, settings);
-        auto resp = http::Execute(req, settings, cancel);
+        auto resp = http::Execute(req, settings, cancel, nullptr, cancelHandle);
         if (resp.cancelled) return false;
         if (resp.success) {
             bytesOut.assign(resp.body.begin(), resp.body.end());
@@ -151,7 +152,7 @@ bool DownloadBytesWithRetry(
         }
         errOut = resp.errorMessage;
         if (a < maxRetries) {
-            for (int w = 0; w < a * 500 && !cancel.load(); w += 50) Sleep(50);
+            for (int w = 0; w < a * 500 && !cancel.load() && !(cancelHandle && cancelHandle->cancelled.load()); w += 50) Sleep(50);
         }
     }
     return false;
@@ -171,6 +172,7 @@ void HlsDownloadEngine::Download(
     const auto& mainCancel = control->cancelRequested;
     DownloadItem tplCopy;
     std::string effUrl;
+    DownloadItem initSnap;
     {
         std::lock_guard<std::mutex> lk(itemStateMtx);
         item.isHlsStream = true;
@@ -180,8 +182,9 @@ void HlsDownloadEngine::Download(
         itemThrottler.SetBytesPerSecond(item.speedLimitBytesPerSec);
         effUrl = item.EffectiveUrl();
         tplCopy = item;
+        initSnap = item;
     }
-    onProgress(item);
+    onProgress(initSnap);
 
     std::string workDir = str::PathCombineUtf8(settings.tempDirectory, "hls_" + item.id);
     win7::EnsureDirectoryRecursive(str::ToWide(workDir));
@@ -195,16 +198,24 @@ void HlsDownloadEngine::Download(
         auto req = http::BuildRequestFromItem("GET", mediaUrl, &tplCopy, settings);
         auto resp = http::Execute(req, settings, mainCancel);
         if (resp.cancelled) {
-            std::lock_guard<std::mutex> lk(itemStateMtx);
-            item.status = DownloadStatus::Paused;
-            onProgress(item);
+            DownloadItem snap;
+            {
+                std::lock_guard<std::mutex> lk(itemStateMtx);
+                item.status = DownloadStatus::Paused;
+                snap = item;
+            }
+            onProgress(snap);
             return;
         }
         if (!resp.success) {
-            std::lock_guard<std::mutex> lk(itemStateMtx);
-            item.status = DownloadStatus::Error;
-            item.errorMessage = resp.errorMessage;
-            onProgress(item);
+            DownloadItem snap;
+            {
+                std::lock_guard<std::mutex> lk(itemStateMtx);
+                item.status = DownloadStatus::Error;
+                item.errorMessage = resp.errorMessage;
+                snap = item;
+            }
+            onProgress(snap);
             return;
         }
         playlistText = resp.body;
@@ -231,10 +242,14 @@ void HlsDownloadEngine::Download(
     }
 
     if (!resolvedOk) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.status = DownloadStatus::Error;
-        item.errorMessage = "HLS oynatma listesi cozulemedi.";
-        onProgress(item);
+        DownloadItem snap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Error;
+            item.errorMessage = "HLS oynatma listesi cozulemedi.";
+            snap = item;
+        }
+        onProgress(snap);
         return;
     }
 
@@ -286,14 +301,19 @@ void HlsDownloadEngine::Download(
     }
 
     if (entries.empty()) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.status = DownloadStatus::Error;
-        item.errorMessage = "HLS oynatma listesinde medya parcasi bulunamadi.";
-        onProgress(item);
+        DownloadItem snap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Error;
+            item.errorMessage = "HLS oynatma listesinde medya parcasi bulunamadi.";
+            snap = item;
+        }
+        onProgress(snap);
         return;
     }
 
     int64_t initialDownloaded = 0;
+    DownloadItem startSnap;
     {
         std::lock_guard<std::mutex> lk(itemStateMtx);
         item.hlsTotalSegments = static_cast<int>(entries.size());
@@ -317,8 +337,9 @@ void HlsDownloadEngine::Download(
         }
         item.hlsCompletedSegments = compCount;
         item.downloadedBytes = initialDownloaded;
+        startSnap = item;
     }
-    onProgress(item);
+    onProgress(startSnap);
 
     std::vector<uint8_t> initBytes;
     if (!initUrl.empty()) {
@@ -326,10 +347,14 @@ void HlsDownloadEngine::Download(
         if (!ReadAllBytes(initPath, initBytes)) {
             std::string err;
             if (!DownloadBytesWithRetry(initUrl, tplCopy, settings, mainCancel, initBytes, err)) {
-                std::lock_guard<std::mutex> lk(itemStateMtx);
-                item.status = mainCancel.load() ? DownloadStatus::Paused : DownloadStatus::Error;
-                if (!mainCancel.load()) item.errorMessage = err;
-                onProgress(item);
+                DownloadItem snap;
+                {
+                    std::lock_guard<std::mutex> lk(itemStateMtx);
+                    item.status = mainCancel.load() ? DownloadStatus::Paused : DownloadStatus::Error;
+                    if (!mainCancel.load()) item.errorMessage = err;
+                    snap = item;
+                }
+                onProgress(snap);
                 return;
             }
             WriteAllBytesAtomic(initPath, initBytes);
@@ -344,6 +369,7 @@ void HlsDownloadEngine::Download(
     std::mutex poolMtx;
     struct HlsSlot {
         std::atomic<bool> stopFlag{ false };
+        std::shared_ptr<http::CancelHandle> handle;
         bool finished = false;
         std::thread thr;
     };
@@ -359,6 +385,7 @@ void HlsDownloadEngine::Download(
 
     auto spawnSlot = [&]() {
         auto slot = std::make_unique<HlsSlot>();
+        slot->handle = std::make_shared<http::CancelHandle>();
         HlsSlot* raw = slot.get();
         raw->thr = std::thread([&, raw]() {
             while (!mainCancel.load() && !workerError.load() && !raw->stopFlag.load()) {
@@ -381,8 +408,8 @@ void HlsDownloadEngine::Download(
                 const auto& entry = entries[idx];
                 std::vector<uint8_t> data;
                 std::string err;
-                if (!DownloadBytesWithRetry(entry.url, tplCopy, settings, mainCancel, data, err)) {
-                    if (!mainCancel.load()) {
+                if (!DownloadBytesWithRetry(entry.url, tplCopy, settings, mainCancel, data, err, raw->handle)) {
+                    if (!mainCancel.load() && !raw->stopFlag.load()) {
                         std::lock_guard<std::mutex> plk(poolMtx);
                         if (fatalErr.empty()) fatalErr = err.empty() ? "HLS parca indirilemedi." : err;
                         workerError.store(true);
@@ -407,10 +434,12 @@ void HlsDownloadEngine::Download(
                         if (it != keyCache.end()) {
                             aesKey = it->second;
                         } else {
-                            if (!DownloadBytesWithRetry(entry.keyUrl, tplCopy, settings, mainCancel, aesKey, err)) {
-                                std::lock_guard<std::mutex> plk(poolMtx);
-                                if (fatalErr.empty()) fatalErr = "AES-128 anahtari indirilemedi.";
-                                workerError.store(true);
+                            if (!DownloadBytesWithRetry(entry.keyUrl, tplCopy, settings, mainCancel, aesKey, err, raw->handle)) {
+                                if (!mainCancel.load() && !raw->stopFlag.load()) {
+                                    std::lock_guard<std::mutex> plk(poolMtx);
+                                    if (fatalErr.empty()) fatalErr = "AES-128 anahtari indirilemedi.";
+                                    workerError.store(true);
+                                }
                                 break;
                             }
                             keyCache[entry.keyUrl] = aesKey;
@@ -449,30 +478,35 @@ void HlsDownloadEngine::Download(
     };
 
     auto reconcile = [&]() {
-        std::lock_guard<std::mutex> plk(poolMtx);
-        if (mainCancel.load() || workerError.load()) return;
-        if (nextIdx.load() >= static_cast<int>(entries.size())) return;
+        std::vector<std::shared_ptr<http::CancelHandle>> toAbort;
+        {
+            std::lock_guard<std::mutex> plk(poolMtx);
+            if (mainCancel.load() || workerError.load()) return;
+            if (nextIdx.load() >= static_cast<int>(entries.size())) return;
 
-        int desired = getDesired();
-        int active = 0;
-        for (const auto& w : pool) {
-            if (w && !w->finished && !w->stopFlag.load()) ++active;
-        }
-        if (active < desired) {
-            for (int i = 0; i < desired - active; ++i) spawnSlot();
-        } else if (active > desired) {
-            int excess = active - desired;
-            for (auto it = pool.rbegin(); it != pool.rend() && excess > 0; ++it) {
-                auto& w = *it;
-                if (w && !w->finished && !w->stopFlag.load()) {
-                    w->stopFlag.store(true);
-                    --excess;
+            int desired = getDesired();
+            int active = 0;
+            for (const auto& w : pool) {
+                if (w && !w->finished && !w->stopFlag.load()) ++active;
+            }
+            if (active < desired) {
+                for (int i = 0; i < desired - active; ++i) spawnSlot();
+            } else if (active > desired) {
+                int excess = active - desired;
+                for (auto it = pool.rbegin(); it != pool.rend() && excess > 0; ++it) {
+                    auto& w = *it;
+                    if (w && !w->finished && !w->stopFlag.load()) {
+                        w->stopFlag.store(true);
+                        if (w->handle) toAbort.push_back(w->handle);
+                        --excess;
+                    }
                 }
             }
         }
+        for (const auto& h : toAbort) h->Abort();
     };
 
-    control->onConnectionsChanged = reconcile;
+    control->SetConnectionsChangedCallback(reconcile);
     reconcile();
 
     std::atomic<bool> monStop{ false };
@@ -492,6 +526,7 @@ void HlsDownloadEngine::Download(
             double inst = std::max(0.0, static_cast<double>(cur - lastBytes) / dt);
             lastBytes = cur;
 
+            DownloadItem monSnap;
             {
                 std::lock_guard<std::mutex> lk(itemStateMtx);
                 item.downloadedBytes = cur;
@@ -505,13 +540,26 @@ void HlsDownloadEngine::Download(
                     item.totalBytes = static_cast<int64_t>(
                         (static_cast<double>(cur) / doneSegs) * static_cast<double>(entries.size()));
                 }
+                monSnap = item;
             }
-            onProgress(item);
+            onProgress(monSnap);
         }
     });
 
-    WaitForSingleObject(doneEvent, INFINITE);
-    control->onConnectionsChanged = nullptr;
+    while (WaitForSingleObject(doneEvent, 100) == WAIT_TIMEOUT) {
+        if (mainCancel.load()) {
+            std::vector<std::shared_ptr<http::CancelHandle>> allHandles;
+            {
+                std::lock_guard<std::mutex> plk(poolMtx);
+                for (const auto& w : pool) {
+                    if (w && w->handle) allHandles.push_back(w->handle);
+                }
+            }
+            for (const auto& h : allHandles) h->Abort();
+            break;
+        }
+    }
+    control->ClearConnectionsChangedCallback();
 
     for (;;) {
         std::thread tj;
@@ -530,29 +578,39 @@ void HlsDownloadEngine::Download(
     if (doneEvent) CloseHandle(doneEvent);
 
     if (mainCancel.load()) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.status = DownloadStatus::Paused;
-        item.speedBytesPerSec = 0.0;
-        onProgress(item);
+        DownloadItem snap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Paused;
+            item.speedBytesPerSec = 0.0;
+            snap = item;
+        }
+        onProgress(snap);
         return;
     }
 
     if (workerError.load() || !fatalErr.empty()) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.status = DownloadStatus::Error;
-        item.errorMessage = fatalErr.empty() ? "HLS akisi indirilemedi." : fatalErr;
-        item.speedBytesPerSec = 0.0;
-        onProgress(item);
+        DownloadItem snap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Error;
+            item.errorMessage = fatalErr.empty() ? "HLS akisi indirilemedi." : fatalErr;
+            item.speedBytesPerSec = 0.0;
+            snap = item;
+        }
+        onProgress(snap);
         return;
     }
 
     // Merge segments cleanly into destination
+    DownloadItem mergeSnap;
     {
         std::lock_guard<std::mutex> lk(itemStateMtx);
         item.status = DownloadStatus::Merging;
         item.speedBytesPerSec = 0.0;
+        mergeSnap = item;
     }
-    onProgress(item);
+    onProgress(mergeSnap);
 
     std::string finalDest = item.DestinationPath();
     if (GetFileAttributesW(str::ToWide(finalDest).c_str()) != INVALID_FILE_ATTRIBUTES &&
@@ -565,37 +623,60 @@ void HlsDownloadEngine::Download(
     HANDLE hOut = CreateFileW(str::ToWide(finalDest).c_str(), GENERIC_WRITE, 0,
         nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hOut == INVALID_HANDLE_VALUE) {
-        std::lock_guard<std::mutex> lk(itemStateMtx);
-        item.status = DownloadStatus::Error;
-        item.errorMessage = "HLS cikis dosyasi olusturulamadi.";
-        onProgress(item);
+        DownloadItem snap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Error;
+            item.errorMessage = "HLS cikis dosyasi olusturulamadi.";
+            snap = item;
+        }
+        onProgress(snap);
         return;
     }
 
     int64_t finalSize = 0;
-    auto writeVec = [&](const std::vector<uint8_t>& buf) {
+    auto writeVec = [&](const std::vector<uint8_t>& buf) -> bool {
         size_t pos = 0;
         while (pos < buf.size()) {
             DWORD ch = static_cast<DWORD>(std::min<size_t>(buf.size() - pos, 4 * 1024 * 1024));
             DWORD w = 0;
-            WriteFile(hOut, buf.data() + pos, ch, &w, nullptr);
+            if (!WriteFile(hOut, buf.data() + pos, ch, &w, nullptr) || w == 0) {
+                return false;
+            }
             pos += w;
         }
         finalSize += static_cast<int64_t>(buf.size());
+        return true;
     };
 
-    if (!initBytes.empty()) writeVec(initBytes);
+    bool writeOk = true;
+    if (!initBytes.empty()) writeOk = writeVec(initBytes);
     for (size_t i = 0; i < entries.size(); ++i) {
         std::string sp = GetHlsSegPath(workDir, static_cast<int>(i));
-        std::vector<uint8_t> segBytes;
-        if (ReadAllBytes(sp, segBytes)) writeVec(segBytes);
-        DeleteFileW(str::ToWide(sp).c_str());
+        if (writeOk) {
+            std::vector<uint8_t> segBytes;
+            if (ReadAllBytes(sp, segBytes)) writeOk = writeVec(segBytes);
+        }
+        if (writeOk) DeleteFileW(str::ToWide(sp).c_str());
     }
     CloseHandle(hOut);
+    if (!writeOk) {
+        DeleteFileW(str::ToWide(finalDest).c_str());
+        DownloadItem snap;
+        {
+            std::lock_guard<std::mutex> lk(itemStateMtx);
+            item.status = DownloadStatus::Error;
+            item.errorMessage = "HLS dosyasi diske yazilamadi (disk dolu olabilir).";
+            snap = item;
+        }
+        onProgress(snap);
+        return;
+    }
     DeleteFileW(str::ToWide(str::PathCombineUtf8(workDir, "init.bin")).c_str());
     RemoveDirectoryW(str::ToWide(workDir).c_str());
 
     auto sums = crypto::ComputeFileChecksums(str::ToWide(finalDest));
+    DownloadItem doneSnap;
     {
         std::lock_guard<std::mutex> lk(itemStateMtx);
         item.downloadedBytes = finalSize;
@@ -605,9 +686,10 @@ void HlsDownloadEngine::Download(
         item.md5 = sums.md5;
         item.completedAt = str::FormatNowIsoLocal();
         item.status = DownloadStatus::Completed;
+        doneSnap = item;
     }
     diag::LogItem(&item, "HLS", "Tamamlandi | Parcalar=" + std::to_string(entries.size()) + " | SHA256=" + sums.sha256);
-    onProgress(item);
+    onProgress(doneSnap);
 }
 
 } // namespace turbodm

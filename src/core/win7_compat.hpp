@@ -28,6 +28,8 @@ int ScaleForDpi(int px96, UINT dpi);
 
 // Safe immersive dark title bar (Windows 10 build 18985+; no-op on Windows 7)
 void TrySetDarkTitleBar(HWND hwnd, bool dark);
+// Safe Windows 11 DWM caption/text/border colors (no-op on Windows 7/10)
+void TrySetWindowCaptionColor(HWND hwnd, COLORREF captionColor, COLORREF textColor, COLORREF borderColor);
 
 // Configures WinHTTP handle with TLS 1.2/1.1/1.0 cleanly on Windows 7 SP1 and newer
 void ConfigureWinHttpTlsSafe(HINTERNET hSession);

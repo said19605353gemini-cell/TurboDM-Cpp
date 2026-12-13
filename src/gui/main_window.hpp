@@ -3,6 +3,8 @@
 #include "app_state.hpp"
 #include <windows.h>
 #include <commctrl.h>
+#include <array>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -19,12 +21,17 @@ private:
 
     void CreateMenus();
     void CreateControls();
+    void ApplyFonts();
     void LayoutControls();
     void PopulateSidebar();
-    void RebuildList();
+    void UpdateSidebarCounts();
+    void RebuildList(bool forceImmediate = false);
     void UpdateRowTexts(int listIdx, const DownloadItem& item);
-    void UpdateStatusBarAndSparkline();
+    void UpdateStatusBarAndSparkline(bool pushSparklineSample);
     void RefreshTheme();
+    void RefreshLanguage();
+    void PaintChrome(HDC hdc);
+
     void WireManagerCallbacks();
 
     std::vector<std::string> GetSelectedIds() const;
@@ -43,11 +50,13 @@ private:
     HWND hwnd_ = nullptr;
     UINT dpi_ = 96;
     HMENU hMenuBar_ = nullptr;
+    HIMAGELIST listRowImgList_ = nullptr;
 
     // Toolbar owner-draw buttons + Search + Theme
     std::vector<HWND> toolbarBtns_;
     HWND searchEdit_ = nullptr;
     HWND themeBtn_ = nullptr;
+    RECT searchPillRc_{};
 
     // Sidebar + Sparkline
     HWND treeView_ = nullptr;
@@ -66,6 +75,20 @@ private:
     std::string lastClipUrl_;
     bool trayAdded_ = false;
     bool realExit_ = false;
+    bool bridgeOnline_ = false;
+
+    std::atomic<bool> stateDirtyPending_{ false };
+    ULONGLONG lastDirtyRefreshTick_ = 0;
+    int lastCountTotal_ = -1;
+    int lastCountUnfin_ = -1;
+    int lastCountDone_ = -1;
+    AppLanguage lastCountLang_ = AppLanguage::Turkish;
+    std::vector<std::array<std::wstring, 8>> cachedRowTexts_;
+    std::vector<DownloadStatus> cachedRowStatus_;
+    std::vector<int> cachedRowProgKey_;
+    std::wstring lastSpeedLblText_;
+    std::wstring lastCapLblText_;
+    std::wstring lastStatusLblText_;
 
     HTREEITEM hTreeAll_ = nullptr;
     HTREEITEM hTreeUnfin_ = nullptr;

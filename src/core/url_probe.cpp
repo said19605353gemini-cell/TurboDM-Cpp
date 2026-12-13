@@ -187,8 +187,13 @@ UrlProbeResult UrlProbeService::Probe(
             rReq.hasRange = true;
             rReq.rangeStart = 0;
             rReq.rangeEnd = 0;
-            auto rResp = http::Execute(rReq, settings, cancel);
-            if (rResp.success && rResp.statusCode == 206) {
+            bool stoppedEarly = false;
+            auto rResp = http::Execute(rReq, settings, cancel, [&](const uint8_t*, size_t) -> bool {
+                stoppedEarly = true;
+                return false;
+            });
+            if ((rResp.success || (stoppedEarly && rResp.statusCode >= 200 && rResp.statusCode < 300)) &&
+                rResp.statusCode == 206) {
                 PopulateFromResponse(rResp, result);
                 result.isResumable = true;
             }
@@ -198,9 +203,14 @@ UrlProbeResult UrlProbeService::Probe(
         rReq.hasRange = true;
         rReq.rangeStart = 0;
         rReq.rangeEnd = 0;
-        auto rResp = http::Execute(rReq, settings, cancel);
+        bool stoppedEarly = false;
+        auto rResp = http::Execute(rReq, settings, cancel, [&](const uint8_t*, size_t) -> bool {
+            stoppedEarly = true;
+            return false;
+        });
         result.httpStatusCode = rResp.statusCode;
-        if (rResp.success || rResp.statusCode == 206) {
+        bool okStatus = rResp.success || (stoppedEarly && rResp.statusCode >= 200 && rResp.statusCode < 300);
+        if (okStatus || rResp.statusCode == 206) {
             PopulateFromResponse(rResp, result);
             if (rResp.statusCode == 206) result.isResumable = true;
         } else {
